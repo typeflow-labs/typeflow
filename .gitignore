@@ -1,0 +1,27 @@
+*.iml
+.idea
+.gradle
+.kotlin
+local.properties
+.DS_Store
+Gemfile
+build
+app/build
+app/release
+app/.cxx
+app/.attach_*
+fastlane/Appfile
+tools/*.txt
+*.patch
+*.diff
+*.sh
+
+# TypeFlow binaries & local capsules
+*.apk
+*.aab
+*.nup*
+*.onnx
+neuralime/.cxx
+neuralime/build
+neuralime/src/main/assets/neural_ime/
+neuralime/src/main/jniLibs/

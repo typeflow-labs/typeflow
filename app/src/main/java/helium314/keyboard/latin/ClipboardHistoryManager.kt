@@ -1,0 +1,726 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+package helium314.keyboard.latin
+
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.ContentUris
+import android.content.Context
+import android.graphics.Outline
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.text.InputType
+import android.text.TextUtils
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.view.inputmethod.EditorInfo
+import android.widget.ImageView
+import androidx.core.view.inputmethod.InputContentInfoCompat
+import androidx.core.view.isGone
+import androidx.core.view.isVisible
+import helium314.keyboard.compat.ClipboardManagerCompat
+import helium314.keyboard.event.Event
+import helium314.keyboard.event.HapticEvent
+import helium314.keyboard.keyboard.KeyboardTypeface
+import helium314.keyboard.keyboard.TypeFlowVectorIconDrawable
+import helium314.keyboard.keyboard.buildOneUi9FrostedGlassDrawable
+import helium314.keyboard.keyboard.clipboard.ClipboardPermissionActivity
+import helium314.keyboard.keyboard.internal.KeyboardIconsSet
+import helium314.keyboard.keyboard.internal.keyboard_parser.floris.KeyCode
+import helium314.keyboard.latin.common.ColorType
+import helium314.keyboard.latin.common.Constants
+import helium314.keyboard.latin.common.isValidNumber
+import helium314.keyboard.latin.database.ClipboardDao
+import helium314.keyboard.latin.databinding.ClipboardSuggestionBinding
+import helium314.keyboard.latin.settings.Defaults
+import helium314.keyboard.latin.settings.Settings
+import helium314.keyboard.latin.utils.ExecutorUtils
+import helium314.keyboard.latin.utils.InputTypeUtils
+import helium314.keyboard.latin.utils.Log
+import helium314.keyboard.latin.utils.ToolbarKey
+import helium314.keyboard.latin.utils.dpToPx
+import helium314.keyboard.latin.utils.isDarkColor
+import helium314.keyboard.latin.utils.prefs
+import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.Collections
+
+class ClipboardHistoryManager(
+    private val latinIME: LatinIME
+) : ClipboardManager.OnPrimaryClipChangedListener {
+
+    private lateinit var clipboardManager: ClipboardManager
+    private var clipboardSuggestionView: View? = null
+    private var clipboardDao: ClipboardDao? = null
+    private var tempPrimaryClip = false
+    private var lastSyncedTextHash: Int = 0
+    private var lastSyncedImageKey: String = ""
+    private val ingestedMediaStoreIds: MutableSet<Long> = Collections.synchronizedSet(HashSet())
+    @Volatile
+    private var mediaSyncRunning = false
+
+    fun onCreate() {
+        clipboardManager = latinIME.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboardManager.addPrimaryClipChangedListener(this)
+        clipboardDao = ClipboardDao.getInstance(latinIME)
+        if (latinIME.mSettings.current.mClipboardHistoryEnabled) {
+            fetchPrimaryClip()
+        }
+    }
+
+    fun onDestroy() {
+        if (this::clipboardManager.isInitialized) {
+            clipboardManager.removePrimaryClipChangedListener(this)
+        }
+    }
+
+    override fun onPrimaryClipChanged() {
+        if (latinIME.mSettings.current?.mClipboardHistoryEnabled == true) {
+            fetchPrimaryClip()
+            dontShowCurrentSuggestion = false
+        }
+    }
+
+    private fun extractImageUri(item: ClipData.Item, desc: ClipDescription?): Uri? {
+        val u = item.uri ?: return null
+        if (desc?.hasMimeType("image/*") == true) return u
+        val crType = runCatching { latinIME.contentResolver.getType(u) }.getOrNull()
+        if (crType?.startsWith("image/", ignoreCase = true) == true) return u
+        if (item.text == null) {
+            val s = u.toString()
+            if (s.contains("image", true) ||
+                s.contains("photo", true) ||
+                s.contains("screenshot", true) ||
+                s.contains("/media/", true) ||
+                s.endsWith(".png", true) ||
+                s.endsWith(".jpg", true) ||
+                s.endsWith(".jpeg", true) ||
+                s.endsWith(".webp", true) ||
+                s.endsWith(".gif", true)
+            ) {
+                return u
+            }
+        }
+        return null
+    }
+
+    private fun extractPureText(item: ClipData.Item, desc: ClipDescription?): String? {
+        item.text?.toString()?.let { if (it.isNotBlank()) return it }
+        item.htmlText?.let {
+            val coerced = runCatching { item.coerceToText(latinIME)?.toString() }.getOrNull()
+            if (!coerced.isNullOrBlank()) return coerced
+        }
+        if (item.uri == null && desc?.hasMimeType("text/*") == true) {
+            val coerced = runCatching { item.coerceToText(latinIME)?.toString() }.getOrNull()
+            if (!coerced.isNullOrBlank()) return coerced
+        }
+        return null
+    }
+
+    /**
+     * Sync system clipboard + recent Samsung screenshots when IME window gains focus
+     * (crucial on Samsung One UI / Android 10+, where background `onPrimaryClipChanged`
+     * returns `null` while the keyboard is hidden).
+     */
+    fun syncFromSystemClipboardOnFocus(): Boolean {
+        val curSettings = latinIME.mSettings.current ?: return false
+        if (!this::clipboardManager.isInitialized || !curSettings.mClipboardHistoryEnabled || tempPrimaryClip) return false
+
+        syncRecentMediaStoreScreenshotsAsync()
+
+        var discoveredNewPrimary = false
+        try {
+            val clipData = clipboardManager.primaryClip ?: return false
+            if (clipData.itemCount == 0) return false
+            val desc = clipData.description
+            val clipTs = ClipboardManagerCompat.getClipTimestamp(clipData)
+            for (idx in 0 until minOf(clipData.itemCount, 3)) {
+                val item = clipData.getItemAt(idx) ?: continue
+                // 1. Always check image URI FIRST — never call coerceToText() on an image URI!
+                val imgUri = extractImageUri(item, desc)
+                if (imgUri != null) {
+                    if (maySaveFromUri(imgUri, latinIME)) {
+                        val imgKey = "$imgUri@$clipTs"
+                        if (imgKey != lastSyncedImageKey) {
+                            val ts = if (clipTs > 0L) clipTs else System.currentTimeMillis()
+                            val saved = clipboardDao?.addClipUri(
+                                ts,
+                                false,
+                                imgUri,
+                                desc ?: ClipDescription("Image", arrayOf("image/*")),
+                                latinIME
+                            )
+                            if (saved != null) {
+                                lastSyncedImageKey = imgKey
+                                dontShowCurrentSuggestion = false
+                                discoveredNewPrimary = true
+                            }
+                        }
+                    }
+                    continue
+                }
+
+                // 2. Pure text item
+                val rawText = extractPureText(item, desc)?.trim() ?: ""
+                if (rawText.isNotEmpty()) {
+                    if (idx == 0) {
+                        val h = rawText.hashCode()
+                        if (h != lastSyncedTextHash) {
+                            lastSyncedTextHash = h
+                            dontShowCurrentSuggestion = false
+                            discoveredNewPrimary = true
+                        }
+                    }
+                    val ts = maxOf(clipTs, System.currentTimeMillis() - idx * 50L)
+                    clipboardDao?.addClip(ts, false, rawText)
+                } else if (idx == 0 && item.uri != null && desc != null && maySaveFromUri(item.uri, latinIME)) {
+                    val ts = if (clipTs > 0L) clipTs else System.currentTimeMillis()
+                    clipboardDao?.addClipUri(ts, false, item.uri, desc, latinIME)
+                }
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "syncFromSystemClipboardOnFocus warning", e)
+        }
+        return discoveredNewPrimary
+    }
+
+    /**
+     * Samsung One UI saves Power+VolDown screenshots directly to MediaStore (`Pictures/Screenshots` / `DCIM/Screenshots`)
+     * without always writing to Android's system ClipboardManager. When media permission is granted,
+     * automatically ingest fresh screenshots taken within the last 15 minutes!
+     */
+    fun syncRecentMediaStoreScreenshotsAsync(onIngestedOnUi: (() -> Unit)? = null) {
+        if (mediaSyncRunning || !ClipboardPermissionActivity.hasMediaImagesPermission(latinIME)) return
+        val saveUriData = latinIME.prefs().getBoolean(Settings.PREF_CLIPBOARD_USE_FILES, Defaults.PREF_CLIPBOARD_USE_FILES)
+        if (!saveUriData) return
+
+        mediaSyncRunning = true
+        ExecutorUtils.getBackgroundExecutor(ExecutorUtils.KEYBOARD).execute {
+            var addedAny = false
+            var addedFreshForBar = false
+            try {
+                val nowMs = System.currentTimeMillis()
+                val minDateAddedSec = (nowMs / 1000L) - 900L // last 15 minutes
+                val projection = buildList {
+                    add(MediaStore.Images.Media._ID)
+                    add(MediaStore.Images.Media.DISPLAY_NAME)
+                    add(MediaStore.Images.Media.MIME_TYPE)
+                    add(MediaStore.Images.Media.DATE_ADDED)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        add(MediaStore.Images.Media.RELATIVE_PATH)
+                    }
+                }.toTypedArray()
+
+                latinIME.contentResolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    "${MediaStore.Images.Media.DATE_ADDED} >= ?",
+                    arrayOf(minDateAddedSec.toString()),
+                    "${MediaStore.Images.Media.DATE_ADDED} DESC"
+                )?.use { cursor ->
+                    var inspected = 0
+                    while (cursor.moveToNext() && inspected < 5) {
+                        inspected++
+                        val mediaId = cursor.getLong(0)
+                        if (mediaId in ingestedMediaStoreIds) continue
+                        val displayName = cursor.getString(1).orEmpty()
+                        val mime = cursor.getString(2)?.takeIf { it.startsWith("image/", true) } ?: "image/png"
+                        val dateAddedSec = cursor.getLong(3)
+                        val relPath = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && cursor.columnCount > 4) {
+                            cursor.getString(4).orEmpty()
+                        } else ""
+
+                        val isPartialUserSelected = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                            androidx.core.content.ContextCompat.checkSelfPermission(
+                                latinIME,
+                                android.Manifest.permission.READ_MEDIA_IMAGES
+                            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                        val looksLikeScreenshot = isPartialUserSelected ||
+                            displayName.contains("screenshot", ignoreCase = true) ||
+                            displayName.contains("скриншот", ignoreCase = true) ||
+                            relPath.contains("screenshot", ignoreCase = true) ||
+                            relPath.contains("скриншот", ignoreCase = true)
+                        if (!looksLikeScreenshot) continue
+
+                        ingestedMediaStoreIds.add(mediaId)
+                        val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediaId)
+                        val tsMs = if (dateAddedSec > 0L) minOf(nowMs, dateAddedSec * 1000L) else nowMs
+                        val saved = clipboardDao?.addClipUri(
+                            tsMs,
+                            false,
+                            uri,
+                            ClipDescription("Скриншот", arrayOf(mime)),
+                            latinIME
+                        )
+                        if (saved != null) {
+                            addedAny = true
+                            if (nowMs - tsMs <= RECENT_TIME_MILLIS) {
+                                addedFreshForBar = true
+                            }
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "MediaStore screenshot sync skipped", t)
+            } finally {
+                mediaSyncRunning = false
+                if (addedAny) {
+                    latinIME.mHandler.post {
+                        if (addedFreshForBar) {
+                            dontShowCurrentSuggestion = false
+                            latinIME.mHandler.postResumeSuggestions(false)
+                        }
+                        onIngestedOnUi?.invoke()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun fetchPrimaryClip() {
+        if (tempPrimaryClip) return
+        val clipData = try { clipboardManager.primaryClip } catch (_: Throwable) { null } ?: return
+        if (clipData.itemCount == 0) return
+        val clipItem = clipData.getItemAt(0) ?: return
+        val description = clipData.description
+        val rawTs = ClipboardManagerCompat.getClipTimestamp(clipData)
+        val timeStamp = maxOf(rawTs, System.currentTimeMillis())
+
+        val imgUri = extractImageUri(clipItem, description)
+        if (imgUri != null) {
+            if (maySaveFromUri(imgUri, latinIME)) {
+                val imgKey = "$imgUri@$rawTs"
+                val saved = clipboardDao?.addClipUri(
+                    timeStamp,
+                    false,
+                    imgUri,
+                    description ?: ClipDescription("Image", arrayOf("image/*")),
+                    latinIME
+                )
+                if (saved != null) {
+                    lastSyncedImageKey = imgKey
+                }
+            }
+            return
+        }
+
+        val pureText = extractPureText(clipItem, description)
+        if (!pureText.isNullOrBlank()) {
+            lastSyncedTextHash = pureText.trim().hashCode()
+            clipboardDao?.addClip(timeStamp, false, pureText)
+        } else if (clipItem.uri != null && description != null && maySaveFromUri(clipItem.uri, latinIME)) {
+            clipboardDao?.addClipUri(timeStamp, false, clipItem.uri, description, latinIME)
+        }
+    }
+
+    fun getPrimaryClipIfText(): String? {
+        if (tempPrimaryClip) return null
+        val clipData = try { clipboardManager.primaryClip } catch (_: Throwable) { null } ?: return null
+        if (clipData.itemCount == 0) return null
+        val clipItem = clipData.getItemAt(0) ?: return null
+        if (extractImageUri(clipItem, clipData.description) != null) return null
+        return extractPureText(clipItem, clipData.description)?.takeIf { it.isNotEmpty() }
+    }
+
+    fun pasteWithoutChangingClips(content: InputContentInfoCompat) {
+        Log.d(TAG, "trying fallback pasting with system clipboard")
+        val primaryClip = try { clipboardManager.primaryClip } catch (_: Throwable) { null }
+        val tempClip = ClipData(content.description, ClipData.Item(content.contentUri))
+        tempPrimaryClip = true
+        clipboardManager.setPrimaryClip(tempClip)
+        latinIME.onEvent(Event.createSoftwareKeypressEvent(KeyCode.CLIPBOARD_PASTE, 0,
+            Constants.NOT_A_COORDINATE, Constants.NOT_A_COORDINATE, false))
+        tempPrimaryClip = false
+        if (primaryClip == null)
+            return
+        GlobalScope.launch {
+            delay(500)
+            try {
+                clipboardManager.setPrimaryClip(primaryClip)
+            } catch (e: Exception) {
+                Log.i(TAG, "could not go back to old primary clip", e)
+                val clip = clipboardDao?.getAll()?.firstOrNull { it.timeStamp == ClipboardManagerCompat.getClipTimestamp(primaryClip) }
+                if (clip?.filename != null)
+                    clipboardManager.setPrimaryClip(ClipData(
+                        ClipDescription(clip.text, clip.mimeTypes?.toTypedArray()),
+                        ClipData.Item(clip.getContentUri(latinIME))
+                    ))
+                else if (clip != null)
+                    clipboardManager.setPrimaryClip(ClipData(
+                        ClipDescription("", arrayOf("text/*")),
+                        ClipData.Item(clip.text)
+                    ))
+            }
+        }
+    }
+
+    fun toggleClipPinned(id: Long) {
+        clipboardDao?.togglePinned(id)
+    }
+
+    fun clearHistory() {
+        clipboardDao?.clearNonPinned()
+        ClipboardManagerCompat.clearPrimaryClip(clipboardManager)
+        removeClipboardSuggestion()
+    }
+
+    fun canRemove(index: Int) = clipboardDao?.let { index in 0 until it.count() && !it.isPinned(index) } ?: false
+
+    fun canRemoveById(id: Long): Boolean = clipboardDao?.get(id)?.isPinned == false
+
+    fun removeEntry(index: Int) {
+        if (canRemove(index))
+            clipboardDao?.deleteClipAt(index)
+    }
+
+    fun removeEntryById(id: Long): Boolean = clipboardDao?.deleteClipById(id) == true
+
+    fun sortHistoryEntries() {
+        clipboardDao?.sort()
+    }
+
+    fun prepareClipboardHistory() {
+        clipboardDao?.clearOldClips(true)
+        syncFromSystemClipboardOnFocus()
+    }
+
+    fun getHistorySize() = clipboardDao?.count() ?: 0
+
+    fun getHistoryEntry(position: Int) = clipboardDao?.getAt(position)
+
+    fun getHistoryEntryContent(id: Long) = clipboardDao?.get(id)
+
+    fun getFilteredEntries(filterMode: Int): List<ClipboardHistoryEntry> {
+        val all = clipboardDao?.getAll() ?: emptyList()
+        return when (filterMode) {
+            FILTER_PINNED -> all.filter { it.isPinned }
+            FILTER_IMAGES -> all.filter { it.filename != null }
+            FILTER_LINKS_CODES -> all.filter { isLinkOrCodeEntry(it) }
+            else -> all.toList()
+        }
+    }
+
+    fun setHistoryChangeListener(listener: ClipboardDao.Listener?) {
+        clipboardDao?.listener = listener
+    }
+
+    private fun isClipSensitive(inputType: Int): Boolean {
+        runCatching { ClipboardManagerCompat.getClipSensitivity(clipboardManager.primaryClip?.description) }
+            .getOrNull()?.let { return it }
+        return InputTypeUtils.isPasswordInputType(inputType)
+    }
+
+    fun getClipboardSuggestionView(editorInfo: EditorInfo?, parent: ViewGroup?): View? {
+        clipboardSuggestionView = null
+
+        if (!this::clipboardManager.isInitialized || !latinIME.mSettings.current.mSuggestClipboardContent) return null
+        if (dontShowCurrentSuggestion || parent == null) return null
+
+        val now = System.currentTimeMillis()
+        val inputType = editorInfo?.inputType ?: InputType.TYPE_NULL
+
+        // Check primaryClip first; also check latest recent image in ClipboardDao (e.g. fresh Samsung screenshot!)
+        val clipData = try { clipboardManager.primaryClip } catch (_: Throwable) { null }
+        val clipItem = if (clipData != null && clipData.itemCount > 0) clipData.getItemAt(0) else null
+        val clipDesc = clipData?.description
+        val rawClipTs = if (clipData != null) ClipboardManagerCompat.getClipTimestamp(clipData) else 0L
+        val clipTs = if (rawClipTs > 0L) rawClipTs else now
+
+        val primaryImgUri = if (clipItem != null) extractImageUri(clipItem, clipDesc) else null
+        var recentImageEntry: ClipboardHistoryEntry? = null
+        if (primaryImgUri != null && now - clipTs <= RECENT_TIME_MILLIS) {
+            recentImageEntry = clipboardDao?.getAll()?.maxByOrNull { it.timeStamp }?.takeIf {
+                it.isImage && now - it.timeStamp <= RECENT_TIME_MILLIS
+            } ?: if (maySaveFromUri(primaryImgUri, latinIME)) {
+                clipboardDao?.addClipUri(
+                    clipTs,
+                    false,
+                    primaryImgUri,
+                    clipDesc ?: ClipDescription("Image", arrayOf("image/*")),
+                    latinIME
+                )
+            } else null
+        } else {
+            val latestDaoImage = clipboardDao?.getAll()?.filter { it.isImage }?.maxByOrNull { it.timeStamp }
+            val latestDaoAny = clipboardDao?.getAll()?.maxByOrNull { it.timeStamp }
+            if (latestDaoImage != null &&
+                latestDaoImage.id == latestDaoAny?.id &&
+                now - latestDaoImage.timeStamp <= RECENT_TIME_MILLIS
+            ) {
+                recentImageEntry = latestDaoImage
+            }
+        }
+
+        val hasImage = recentImageEntry != null || (primaryImgUri != null && now - clipTs <= RECENT_TIME_MILLIS)
+        val pureText = if (!hasImage && clipItem != null && now - clipTs <= RECENT_TIME_MILLIS) {
+            extractPureText(clipItem, clipDesc)
+        } else null
+        val hasText = !pureText.isNullOrBlank()
+        if (!hasText && !hasImage) return null
+
+        val binding = ClipboardSuggestionBinding.inflate(LayoutInflater.from(latinIME), parent, false)
+        val textView = binding.clipboardSuggestionText
+        val density = latinIME.resources.displayMetrics.density
+        var textToCommit = pureText.orEmpty()
+
+        if (hasImage) {
+            if (InputTypeUtils.isNumberInputType(inputType) || InputTypeUtils.isPasswordInputType(inputType)) return null
+            val imageView = binding.clipboardSuggestionImage
+            val bmp = recentImageEntry?.loadThumbnailBitmap(160)
+            if (bmp != null) {
+                imageView.setImageBitmap(bmp)
+            } else if (primaryImgUri != null) {
+                try {
+                    imageView.setImageURI(primaryImgUri)
+                } catch (e: Exception) {
+                    Log.w(TAG, "error setting clipboard image uri", e)
+                    return null
+                }
+            } else {
+                return null
+            }
+            val thumbPx = 24.dpToPx(latinIME.resources)
+            imageView.layoutParams = imageView.layoutParams.apply {
+                width = thumbPx
+                height = thumbPx
+            }
+            imageView.setPadding(0, 0, 0, 0)
+            imageView.scaleType = ImageView.ScaleType.CENTER_CROP
+            val rPx = 6f * density
+            imageView.outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, rPx)
+                }
+            }
+            imageView.clipToOutline = true
+            imageView.isVisible = true
+
+            textView.setCompoundDrawablesRelative(null, null, null, null)
+            KeyboardTypeface.applyToTextView(textView)
+            textView.text = "Вставить"
+            binding.root.tag = false
+        } else if (hasText) {
+            val singleLine = textToCommit.replace(Regex("\\s+"), " ").trim()
+            if (singleLine.isEmpty()) return null
+
+            val otpCode = extractOtpCode(singleLine)
+            if (InputTypeUtils.isNumberInputType(inputType) && otpCode == null && !textToCommit.isValidNumber()) {
+                return null
+            }
+
+            val colors = latinIME.mSettings.current.mColors
+            val iconSize = 16.dpToPx(latinIME.resources)
+            val iconColor = colors.get(ColorType.CLIPBOARD_SUGGESTION_ICON)
+
+            val smartDisplay: String
+            val leadingDrawable: android.graphics.drawable.Drawable?
+            if (otpCode != null) {
+                textToCommit = otpCode
+                smartDisplay = if (isClipSensitive(inputType)) "Код " + "•".repeat(otpCode.length) else "Код $otpCode"
+                leadingDrawable = TypeFlowVectorIconDrawable(
+                    TypeFlowVectorIconDrawable.Kind.KEY_CODE,
+                    colors.get(ColorType.CLIPBOARD_PIN),
+                    iconSize
+                )
+            } else if (singleLine.matches(URL_CLIP_REGEX)) {
+                smartDisplay = formatCompactUrlChip(singleLine)
+                leadingDrawable = TypeFlowVectorIconDrawable(
+                    TypeFlowVectorIconDrawable.Kind.LINK_CHAIN,
+                    iconColor,
+                    iconSize
+                )
+            } else if (singleLine.matches(PHONE_CLIP_REGEX)) {
+                smartDisplay = singleLine.take(24)
+                leadingDrawable = KeyboardIconsSet.instance.getIconDrawable(ToolbarKey.PASTE.name.lowercase())?.mutate()?.also {
+                    colors.setColor(it, ColorType.CLIPBOARD_SUGGESTION_ICON)
+                }
+            } else if (singleLine.matches(EMAIL_CLIP_REGEX)) {
+                smartDisplay = singleLine.take(32)
+                leadingDrawable = KeyboardIconsSet.instance.getIconDrawable(ToolbarKey.PASTE.name.lowercase())?.mutate()?.also {
+                    colors.setColor(it, ColorType.CLIPBOARD_SUGGESTION_ICON)
+                }
+            } else {
+                val shortened = singleLine.take(48)
+                smartDisplay = if (isClipSensitive(inputType)) "•".repeat(minOf(10, shortened.length)) else shortened
+                leadingDrawable = KeyboardIconsSet.instance.getIconDrawable(ToolbarKey.PASTE.name.lowercase())?.mutate()?.also {
+                    colors.setColor(it, ColorType.CLIPBOARD_SUGGESTION_ICON)
+                }
+            }
+
+            if (leadingDrawable != null) {
+                leadingDrawable.setBounds(0, 0, iconSize, iconSize)
+                textView.setCompoundDrawablesRelative(leadingDrawable, null, null, null)
+            } else {
+                textView.setCompoundDrawablesRelative(null, null, null, null)
+            }
+            KeyboardTypeface.applyToTextView(textView)
+            textView.text = smartDisplay
+            binding.root.tag = false
+        }
+
+        val capturedImgEntry = recentImageEntry
+        val onClickListener = View.OnClickListener {
+            dontShowCurrentSuggestion = true
+            if (hasImage) {
+                if (capturedImgEntry != null && capturedImgEntry.filename != null) {
+                    latinIME.mKeyboardActionListener.onContent(capturedImgEntry.getContentInfo(latinIME))
+                } else {
+                    latinIME.onEvent(Event.createSoftwareKeypressEvent(KeyCode.CLIPBOARD_PASTE, 0,
+                        Constants.NOT_A_COORDINATE, Constants.NOT_A_COORDINATE, false))
+                }
+            } else {
+                latinIME.onTextInput(textToCommit)
+            }
+            AudioAndHapticFeedbackManager.getInstance().performHapticAndAudioFeedback(KeyCode.NOT_SPECIFIED, it, HapticEvent.KEY_PRESS)
+            binding.root.isGone = true
+        }
+        textView.setOnClickListener(onClickListener)
+        binding.clipboardSuggestionImage.setOnClickListener(onClickListener)
+        binding.root.setOnClickListener(onClickListener)
+
+        val closeButton = binding.clipboardSuggestionClose
+        closeButton.setImageDrawable(KeyboardIconsSet.instance.getIconDrawable(ToolbarKey.CLOSE_HISTORY.name.lowercase()))
+        closeButton.scaleX = 0.78f
+        closeButton.scaleY = 0.78f
+        closeButton.setOnClickListener { removeClipboardSuggestion() }
+
+        val colors = latinIME.mSettings.current.mColors
+        val dark = isDarkColor(colors.get(ColorType.STRIP_BACKGROUND))
+        textView.setTextColor(colors.get(ColorType.KEY_TEXT))
+        colors.setColor(closeButton, ColorType.REMOVE_SUGGESTION_ICON)
+        binding.root.background = buildOneUi9FrostedGlassDrawable(
+            baseColor = colors.get(ColorType.KEY_BACKGROUND),
+            accentColor = colors.get(ColorType.CLIPBOARD_PIN),
+            dark = dark,
+            cornerRadiusPx = 17f * density,
+            density = density,
+            subtleBorder = true
+        )
+
+        clipboardSuggestionView = binding.root
+        return clipboardSuggestionView
+    }
+
+    private fun removeClipboardSuggestion() {
+        dontShowCurrentSuggestion = true
+        val csv = clipboardSuggestionView ?: return
+        if (csv.parent != null && !csv.isGone) {
+            latinIME.setNeutralSuggestionStrip()
+            latinIME.mHandler.postResumeSuggestions(false)
+        }
+        csv.isGone = true
+    }
+
+    companion object {
+        private const val TAG = "ClipboardHistoryManager"
+
+        const val FILTER_ALL = 0
+        const val FILTER_PINNED = 1
+        const val FILTER_IMAGES = 2
+        const val FILTER_LINKS_CODES = 3
+
+        private var dontShowCurrentSuggestion: Boolean = false
+
+        const val RECENT_TIME_MILLIS = 3 * 60 * 1000L // 3 minutes (for inline clipboard chip)
+
+        private val PURE_DIGITS_OTP_REGEX = Regex("^\\d{4,8}$")
+        private val OTP_KEYWORD_REGEX = Regex(
+            "(?:код|парол|подтвержд|вход|провер|авториз|однораз|code|otp|pin|passcode|verif|auth|login|2fa|sms|смс)",
+            RegexOption.IGNORE_CASE
+        )
+        private val OTP_CANDIDATE_REGEX = Regex("(?<!\\d)(\\d{4,8})(?!\\d)")
+        private val URL_CLIP_REGEX = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE)
+        private val PHONE_CLIP_REGEX = Regex("^\\+?\\d[\\d\\s()\\-]{8,18}\\d$")
+        private val EMAIL_CLIP_REGEX = Regex("^[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,12}$")
+
+        @JvmStatic
+        fun isLinkOrCodeEntry(entry: ClipboardHistoryEntry): Boolean {
+            if (entry.filename != null) return false
+            val s = entry.text?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+            if (s.isEmpty()) return false
+            return extractOtpCode(s) != null ||
+                s.matches(URL_CLIP_REGEX) ||
+                s.contains("http://", true) ||
+                s.contains("https://", true) ||
+                s.matches(PHONE_CLIP_REGEX) ||
+                s.matches(EMAIL_CLIP_REGEX)
+        }
+
+        @JvmStatic
+        fun formatRelativeAge(timeStampMs: Long): String {
+            if (timeStampMs <= 0L) return ""
+            val diffSec = maxOf(0L, (System.currentTimeMillis() - timeStampMs) / 1000L)
+            return when {
+                diffSec < 60L -> "сейчас"
+                diffSec < 3600L -> "${diffSec / 60L} мин"
+                diffSec < 86400L -> "${diffSec / 3600L} ч"
+                else -> "${diffSec / 86400L} д"
+            }
+        }
+
+        @JvmStatic
+        fun extractOtpCode(singleLine: String): String? {
+            if (singleLine.matches(PURE_DIGITS_OTP_REGEX)) return singleLine
+            if (singleLine.length > 260 || singleLine.matches(URL_CLIP_REGEX)) return null
+            if (!OTP_KEYWORD_REGEX.containsMatchIn(singleLine)) return null
+            val matches = OTP_CANDIDATE_REGEX.findAll(singleLine).map { it.groupValues[1] }.toList()
+            if (matches.isEmpty()) return null
+            return matches.firstOrNull { cand ->
+                val asInt = cand.toIntOrNull()
+                cand.length != 4 || asInt == null || asInt !in 1990..2035
+            } ?: matches.first()
+        }
+
+        @JvmStatic
+        fun formatCompactUrlChip(url: String): String {
+            return runCatching {
+                val u = Uri.parse(url)
+                val host = (u.host ?: url).removePrefix("www.")
+                val path = u.encodedPath?.takeIf { it.length > 1 } ?: ""
+                val compact = if (path.length > 18) "$host${path.take(16)}…" else "$host$path"
+                compact.take(44)
+            }.getOrDefault(url.removePrefix("https://").removePrefix("http://").take(42))
+        }
+
+        private fun maySaveFromUri(uri: Uri?, context: Context): Boolean {
+            val maxSizeMb = context.prefs().getInt(Settings.PREF_CLIPBOARD_FILES_SIZE_LIMIT, Defaults.PREF_CLIPBOARD_FILES_SIZE_LIMIT)
+            val saveUriData = context.prefs().getBoolean(Settings.PREF_CLIPBOARD_USE_FILES, Defaults.PREF_CLIPBOARD_USE_FILES)
+            if (uri == null || !saveUriData) return false
+            val maxBytes = maxOf(1, maxSizeMb).toLong() * 1_000_000L
+            // 1. Try OpenableColumns.SIZE if provider supports it
+            runCatching {
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                    if (c.moveToFirst() && !c.isNull(0)) {
+                        val size = c.getLong(0)
+                        if (size > 0L) return size <= maxBytes
+                    }
+                }
+            }.onFailure { e ->
+                if (e is SecurityException) {
+                    Log.w(TAG, "SecurityException checking clip URI size", e)
+                    return false
+                }
+            }
+            // 2. Fallback: AssetFileDescriptor length, or allow stream-bounded copy in ClipboardDao.addClipUri!
+            return runCatching {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    val len = afd.length
+                    len <= 0L || len <= maxBytes
+                } ?: true
+            }.getOrElse { e ->
+                if (e is SecurityException) {
+                    Log.w(TAG, "SecurityException opening clip AssetFileDescriptor", e)
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+    }
+}

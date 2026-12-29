@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:orientation="horizontal"
+    android:background="@drawable/clipboard_suggestion_background"
+    android:gravity="center_vertical"
+    android:paddingStart="11dp"
+    android:paddingEnd="9dp"
+    android:layout_marginVertical="5dp"
+    android:layout_width="wrap_content"
+    android:layout_height="34dp"
+    tools:ignore="RtlSymmetry">
+    <ImageView
+        android:id="@+id/clipboard_suggestion_image"
+        android:layout_width="22dp"
+        android:layout_height="22dp"
+        android:layout_marginEnd="7dp"
+        android:visibility="gone"
+        android:scaleType="centerCrop"
+        android:contentDescription="@null" />
+    <TextView
+        android:id="@+id/clipboard_suggestion_text"
+        android:layout_width="wrap_content"
+        android:maxWidth="236dp"
+        android:layout_height="match_parent"
+        android:drawablePadding="6dp"
+        android:paddingStart="1dp"
+        android:paddingEnd="6dp"
+        android:hapticFeedbackEnabled="false"
+        android:soundEffectsEnabled="false"
+        android:singleLine="true"
+        android:gravity="center_vertical"
+        android:ellipsize="end"
+        android:textSize="13sp"
+        android:textStyle="normal"
+        style="?android:attr/textAppearanceSmall" />
+    <ImageView
+        android:id="@+id/clipboard_suggestion_close"
+        android:contentDescription="@string/spoken_clipboard_suggestion"
+        android:src="@drawable/ic_close"
+        android:layout_width="18dp"
+        android:layout_height="18dp"
+        android:padding="2dp"
+        android:alpha="0.68"
+        android:gravity="center" />
+
+</LinearLayout>
