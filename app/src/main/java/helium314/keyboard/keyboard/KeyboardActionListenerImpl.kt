@@ -104,6 +104,9 @@ class KeyboardActionListenerImpl(private val latinIME: LatinIME, private val inp
     }
 
     override fun onCodeInput(primaryCode: Int, x: Int, y: Int, isKeyRepeat: Boolean) {
+        if (primaryCode == KeyCode.DELETE || primaryCode == KeyCode.WORD_LEFT) {
+            helium314.keyboard.latin.neural.TouchDatasetCollector.onRawDeletePressed()
+        }
         when (primaryCode) {
             KeyCode.TOGGLE_AUTOCORRECT -> return settings.toggleAutoCorrect()
             KeyCode.TOGGLE_INCOGNITO_MODE -> {

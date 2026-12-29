@@ -7,6 +7,7 @@ import helium314.keyboard.keyboard.Keyboard
 import helium314.keyboard.keyboard.KeyboardSwitcher
 import helium314.keyboard.keyboard.KeyboardTheme
 import helium314.keyboard.keyboard.PointerTracker
+import helium314.keyboard.latin.InputStyle
 import helium314.keyboard.latin.NgramContext
 import helium314.keyboard.latin.common.ComposedData
 import helium314.keyboard.latin.dictionary.Dictionary
@@ -144,6 +145,7 @@ object NeuralImeBridge {
     @JvmStatic
     fun initAsync(context: Context) {
         runCatching { applyModernUiAndHapticsMigration(context) }
+        runCatching { TouchDatasetCollector.ensureInitialized(context) }
         if (!NeuralImeJni.isLibraryLoaded) return
         if (!initStarted.compareAndSet(false, true)) return
         val appCtx = context.applicationContext
@@ -218,6 +220,7 @@ object NeuralImeBridge {
     fun revertAutocorrectAndShield(origWord: String, correctedWord: String) {
         if (!isReady() || origWord.isBlank()) return
         lastTapCount = 0
+        runCatching { TouchDatasetCollector.onRevertAutocorrect(origWord, correctedWord) }
         runCatching {
             NeuralImeJni.nativeRevertAutocorrectAndShield(origWord.trim(), correctedWord.trim())
         }
@@ -310,10 +313,12 @@ object NeuralImeBridge {
     }
 
     @JvmStatic
+    @JvmOverloads
     fun getSuggestions(
         composedData: ComposedData,
         ngramContext: NgramContext,
-        keyboard: Keyboard
+        keyboard: Keyboard,
+        inputStyle: InputStyle = InputStyle.TYPING
     ): List<SuggestedWordInfo> {
         if (!isReady() || !supportsLocale(keyboard.mId.locale)) return emptyList()
         syncKeyboardIfNeeded(keyboard)
@@ -326,6 +331,19 @@ object NeuralImeBridge {
             lastTapCount = 0
             if (nPts < 2) return emptyList()
             val words = NeuralImeJni.nativeDecodeSwipe(ip.xCoordinates, ip.yCoordinates, ip.times, nPts, ctxText)
+            if (inputStyle == InputStyle.TAIL_BATCH) {
+                val topDecoded = words.firstOrNull { it.isNotEmpty() } ?: ""
+                runCatching {
+                    TouchDatasetCollector.onTailSwipeDecoded(
+                        keyboard,
+                        ip.xCoordinates,
+                        ip.yCoordinates,
+                        ip.times,
+                        nPts,
+                        topDecoded
+                    )
+                }
+            }
             val out = ArrayList<SuggestedWordInfo>(words.size)
             for (i in words.indices) {
                 val w = words[i]
@@ -366,6 +384,16 @@ object NeuralImeBridge {
             lastTapYs = ip.yCoordinates.copyOf(typedCpCount)
             lastTapTs = if (ip.times.size >= typedCpCount) ip.times.copyOf(typedCpCount) else null
             lastTapCount = typedCpCount
+            runCatching {
+                TouchDatasetCollector.onTapCandidatesEvaluated(
+                    keyboard,
+                    typedStr,
+                    lastTapXs,
+                    lastTapYs,
+                    lastTapTs,
+                    typedCpCount
+                )
+            }
         } else {
             lastTapTs = null
             lastTapCount = 0
@@ -423,6 +451,9 @@ object NeuralImeBridge {
         if (!isReady() || word.isBlank()) return
         val cleanWord = word.trim()
         val ctxText = cleanContextString(ngramContext)
+        if (!cleanWord.contains(' ')) {
+            runCatching { TouchDatasetCollector.onWordCommitted(cleanWord) }
+        }
         if (cleanWord.contains(' ')) {
             lastTapCount = 0
             val parts = cleanWord.split(Regex("\\s+")).filter { it.length >= 2 }
@@ -453,6 +484,7 @@ object NeuralImeBridge {
     fun onBackspaceUnlearn(word: String) {
         if (!isReady()) return
         lastTapCount = 0
+        runCatching { TouchDatasetCollector.onBackspaceUnlearn(word) }
         CoroutineScope(Dispatchers.Default).launch {
             runCatching {
                 NeuralImeJni.nativeOnBackspaceUnlearn(word)

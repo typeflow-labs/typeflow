@@ -6,7 +6,7 @@ Zero internet permission. All language modeling, gesture decoding, link sanitiza
 
 ## Download & Auto-Updates
 
-- **Latest Release APK (`v1.8.0`, `arm64-v8a`, Android 7.0+)**:
+- **Latest Release APK (`v1.8.1`, `arm64-v8a`, Android 7.0+)**:
   [**Download `TypeFlow_arm64.apk`**](https://github.com/typeflow-labs/typeflow/releases/latest/download/TypeFlow_arm64.apk)
 - **Automatic updates via [Obtainium](https://github.com/ImranR98/Obtainium)**:
   Add `https://github.com/typeflow-labs/typeflow` in Obtainium — every new release updates seamlessly in one tap.
@@ -31,6 +31,7 @@ Zero internet permission. All language modeling, gesture decoding, link sanitiza
   - **Sensitive Clip & OTP Hygiene**: password-manager copies (`EXTRA_IS_SENSITIVE`) stay masked (`••••••••`) in RAM only for 60 seconds with zero SQLite disk writes; one-time SMS/2FA codes auto-expire 30 seconds after paste (or after 3 minutes).
   - **Offline Tracking-Link Cleaner**: 1-tap removal of `utm_*`, `yclid`, `ymclid`, `fbclid`, `gclid`, `igshid`, `si`, `spm`, and affiliate tracking parameters in long-press clipboard preview.
 - **Cross-Update Dictionary Capsules (`NUP6`)**: export, import, and preserve learned personal weights across app updates.
+- **Opt-In Touch Dataset Collector (`CC0`)**: built-in 30-word swipe/slang/tap sprint trainer and zero-context shuffled `.zip` exporter (`swipes.jsonl`, `taps.jsonl`, `layouts.json`) for building clean open touch datasets directly on device.
 
 ## Building from Source
 

@@ -23,8 +23,8 @@ android {
         applicationId = "com.typeflow.keyboard"
         minSdk = 24
         targetSdk = 37
-        versionCode = 4400
-        versionName = "1.8.0"
+        versionCode = 4410
+        versionName = "1.8.1"
         ndk {
             abiFilters.clear()
             abiFilters.addAll(listOf("arm64-v8a"))

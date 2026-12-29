@@ -810,6 +810,7 @@ public class LatinIME extends InputMethodService implements
         Log.i(TAG, (restarting ? "Res" : "S") +"tarting input. Cursor position = " + editorInfo.initialSelStart + "," + editorInfo.initialSelEnd);
         helium314.keyboard.latin.neural.NeuralImeBridge.onAppFocused(editorInfo.packageName);
         helium314.keyboard.latin.neural.NeuralImeBridge.syncIncognitoMode(currentSettingsValues.mIncognitoModeEnabled);
+        helium314.keyboard.latin.neural.TouchDatasetCollector.onInputFieldChanged(this, editorInfo, currentSettingsValues.mIncognitoModeEnabled);
         if (DebugFlags.DEBUG_ENABLED) {
             EditorInfoCompatUtils.INSTANCE.debugLog(editorInfo, TAG);
         }

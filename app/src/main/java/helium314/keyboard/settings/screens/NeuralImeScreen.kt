@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package helium314.keyboard.settings.screens
 
+import android.content.ClipData
 import android.content.Intent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -35,9 +36,12 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -46,16 +50,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.edit
 import helium314.keyboard.keyboard.KeyboardSwitcher
 import helium314.keyboard.keyboard.KeyboardTheme
 import helium314.keyboard.latin.AudioAndHapticFeedbackManager
 import helium314.keyboard.latin.neural.NeuralImeBridge
+import helium314.keyboard.latin.neural.TouchDatasetCollector
 import helium314.keyboard.latin.settings.Defaults
 import helium314.keyboard.latin.settings.Settings
 import helium314.keyboard.latin.settings.createPrefKeyForBooleanSettings
@@ -69,10 +77,13 @@ import helium314.keyboard.settings.preferences.OneUiFocusCard
 import helium314.keyboard.settings.preferences.OneUiInsetDivider
 import helium314.keyboard.settings.preferences.PreferenceCategory
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 private data class LearnedWordEntry(
@@ -122,6 +133,82 @@ fun NeuralImeScreen(onClickBack: () -> Unit) {
     var searchQuery by remember { mutableStateOf("") }
     var importBanner by remember { mutableStateOf("") }
     var isImporting by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        TouchDatasetCollector.ensureInitialized(ctx)
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            TouchDatasetCollector.stopSprint()
+        }
+    }
+
+    var datasetOptIn by remember { mutableStateOf(TouchDatasetCollector.isOptInEnabled(ctx)) }
+    val datasetStats by TouchDatasetCollector.statsFlow.collectAsState()
+    val sprintEvent by TouchDatasetCollector.sprintEventFlow.collectAsState()
+    var sprintCatIdx by remember { mutableIntStateOf(0) }
+    var sprintActive by remember { mutableStateOf(false) }
+    var sprintQueue by remember { mutableStateOf<List<String>>(emptyList()) }
+    var sprintIdx by remember { mutableIntStateOf(0) }
+    var sprintText by remember { mutableStateOf("") }
+    var sprintLastNote by remember { mutableStateOf("") }
+    var sprintStartMs by remember { mutableLongStateOf(0L) }
+    var lastSeenSprintSeq by remember { mutableLongStateOf(sprintEvent.seq) }
+    var confirmClearDataset by remember { mutableStateOf(false) }
+    val sprintFocusRequester = remember { FocusRequester() }
+
+    val activeSprintCategory = when (sprintCatIdx) {
+        1 -> TouchDatasetCollector.SprintCategory.SLANG_RU
+        2 -> TouchDatasetCollector.SprintCategory.TAP_RU
+        else -> TouchDatasetCollector.SprintCategory.SWIPE_RU
+    }
+
+    LaunchedEffect(selectedTab, sprintActive, sprintIdx, sprintCatIdx, sprintQueue) {
+        if (selectedTab == 1 && sprintActive && sprintIdx in sprintQueue.indices) {
+            TouchDatasetCollector.startSprintPrompt(sprintQueue[sprintIdx], activeSprintCategory)
+        } else {
+            TouchDatasetCollector.stopSprint()
+        }
+    }
+
+    LaunchedEffect(sprintEvent.seq) {
+        if (sprintEvent.seq > lastSeenSprintSeq) {
+            lastSeenSprintSeq = sprintEvent.seq
+            if (sprintActive && sprintQueue.isNotEmpty()) {
+                AudioAndHapticFeedbackManager.getInstance().performPreviewTick()
+                sprintLastNote = "Записано: «${sprintEvent.recordedWord}» (${sprintEvent.pointsCount} тчк)"
+                if (sprintIdx + 1 < sprintQueue.size) {
+                    sprintIdx += 1
+                    delay(95)
+                    sprintText = ""
+                } else {
+                    val sec = ((System.currentTimeMillis() - sprintStartMs) / 1000L).coerceAtLeast(1L)
+                    val wpm = (sprintQueue.size * 60L) / sec
+                    TouchDatasetCollector.stopSprint()
+                    sprintActive = false
+                    delay(95)
+                    sprintText = ""
+                    importBanner = "Спринт завершён: +${sprintQueue.size} слов в датасет (~$wpm сл/мин)."
+                }
+            }
+        }
+    }
+
+    val datasetSavePicker = filePicker { uri ->
+        val cr = ctx.getActivity()?.contentResolver ?: ctx.contentResolver
+        scope.launch {
+            val savedStats = withContext(Dispatchers.IO) {
+                cr.openOutputStream(uri)?.use { out ->
+                    TouchDatasetCollector.writeExportZipToStream(ctx, out)
+                }
+            }
+            importBanner = if (savedStats != null) {
+                "Датасет сохранён: ${savedStats.swipeCount} свайпов и ${savedStats.tapCount} тап-слов (.zip)."
+            } else {
+                "Не удалось сохранить архив датасета."
+            }
+        }
+    }
 
     fun refreshAll() {
         if (NeuralImeBridge.isReady()) {
@@ -709,6 +796,252 @@ fun NeuralImeScreen(onClickBack: () -> Unit) {
                         if (importBanner.isNotEmpty()) {
                             OneUiFocusCard(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
                                 Text(importBanner, modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+
+                        // Opt-in Touch Trajectory Dataset Collector & 30-Word Sprint
+                        PreferenceCategory("Сбор датасета движений (Opt-in)")
+                        OneUiFocusCard(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                            SwitchRow(
+                                title = "Фоновый сбор траекторий свайпов и тапов",
+                                subtitle = "Пишет только отдельные слова без контекста фразы и перемешивает порядок при выгрузке. Пароли, цифры, ссылки, Инкогнито и удалённые через ⌫ слова исключаются.",
+                                checked = datasetOptIn
+                            ) { v ->
+                                datasetOptIn = v
+                                TouchDatasetCollector.setOptInEnabled(ctx, v)
+                                AudioAndHapticFeedbackManager.getInstance().performPreviewTick()
+                            }
+
+                            OneUiInsetDivider()
+                            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(
+                                    text = "Собрано в буфере: ${datasetStats.totalCount} слов (свайпы: ${datasetStats.swipeCount} · тапы: ${datasetStats.tapCount})",
+                                    fontWeight = FontWeight.Medium
+                                )
+                                if (datasetStats.sprintCount > 0) {
+                                    Text(
+                                        text = "Из них в спринт-тренажёре: ${datasetStats.sprintCount} · сеток клавиш: ${datasetStats.layoutCount}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+
+                                SegmentedTabsBar(
+                                    tabs = listOf("Свайпы RU", "Сленг и IT", "Тапы + пробел"),
+                                    selectedIndex = sprintCatIdx,
+                                    onSelect = { idx ->
+                                        sprintCatIdx = idx
+                                        if (sprintActive) {
+                                            val bank = if (idx == 1) TouchDatasetCollector.SPRINT_WORDS_SLANG_RU else TouchDatasetCollector.SPRINT_WORDS_SWIPE_RU
+                                            sprintQueue = bank.shuffled().take(30)
+                                            sprintIdx = 0
+                                            sprintText = ""
+                                            sprintLastNote = ""
+                                            sprintStartMs = System.currentTimeMillis()
+                                        }
+                                    }
+                                )
+
+                                if (!sprintActive) {
+                                    OutlinedButton(
+                                        shape = RoundedCornerShape(16.dp),
+                                        onClick = {
+                                            val bank = if (sprintCatIdx == 1) TouchDatasetCollector.SPRINT_WORDS_SLANG_RU else TouchDatasetCollector.SPRINT_WORDS_SWIPE_RU
+                                            sprintQueue = bank.shuffled().take(30)
+                                            sprintIdx = 0
+                                            sprintText = ""
+                                            sprintLastNote = ""
+                                            sprintStartMs = System.currentTimeMillis()
+                                            lastSeenSprintSeq = sprintEvent.seq
+                                            sprintActive = true
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("Тренажёр: Спринт 30 слов")
+                                    }
+                                } else {
+                                    val promptWord = sprintQueue.getOrNull(sprintIdx) ?: ""
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(14.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = if (sprintCatIdx == 2) "Наберите и нажмите пробел:" else "Проведите свайпом слово:",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                                Text(
+                                                    text = "${sprintIdx + 1} / ${sprintQueue.size}",
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                            Text(
+                                                text = promptWord,
+                                                fontSize = 23.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            OutlinedTextField(
+                                                value = sprintText,
+                                                onValueChange = { sprintText = it },
+                                                singleLine = true,
+                                                shape = RoundedCornerShape(14.dp),
+                                                placeholder = {
+                                                    Text(if (sprintCatIdx == 2) "Быстро двумя пальцами + пробел..." else "Свайпните слово без пробела...")
+                                                },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .focusRequester(sprintFocusRequester)
+                                            )
+                                            LaunchedEffect(sprintActive) {
+                                                if (sprintActive) {
+                                                    delay(80)
+                                                    runCatching { sprintFocusRequester.requestFocus() }
+                                                }
+                                            }
+                                            if (sprintLastNote.isNotEmpty()) {
+                                                Text(
+                                                    text = sprintLastNote,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                TextButton(
+                                                    enabled = sprintIdx > 0,
+                                                    onClick = {
+                                                        TouchDatasetCollector.undoLastSprintRecord()
+                                                        sprintIdx = (sprintIdx - 1).coerceAtLeast(0)
+                                                        sprintText = ""
+                                                        sprintLastNote = "Предыдущее слово отменено — повторите"
+                                                    }
+                                                ) {
+                                                    Text("↺ Повтор пред.")
+                                                }
+                                                TextButton(
+                                                    onClick = {
+                                                        if (sprintIdx + 1 < sprintQueue.size) {
+                                                            sprintIdx += 1
+                                                            sprintText = ""
+                                                        } else {
+                                                            TouchDatasetCollector.stopSprint()
+                                                            sprintActive = false
+                                                            sprintText = ""
+                                                        }
+                                                    }
+                                                ) {
+                                                    Text("Пропустить →")
+                                                }
+                                                TextButton(
+                                                    onClick = {
+                                                        TouchDatasetCollector.stopSprint()
+                                                        sprintActive = false
+                                                        sprintText = ""
+                                                    }
+                                                ) {
+                                                    Text("Стоп")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        enabled = datasetStats.totalCount > 0,
+                                        shape = RoundedCornerShape(16.dp),
+                                        onClick = {
+                                            scope.launch {
+                                                val uri = withContext(Dispatchers.IO) {
+                                                    TouchDatasetCollector.buildShareableZipUri(ctx)
+                                                }
+                                                if (uri != null) {
+                                                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                        type = "application/zip"
+                                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                                        putExtra(Intent.EXTRA_SUBJECT, "TypeFlow Touch Dataset (${datasetStats.totalCount} words)")
+                                                        clipData = ClipData.newRawUri("TypeFlow Dataset", uri)
+                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                    }
+                                                    val chooser = Intent.createChooser(sendIntent, "Отправить датасет TypeFlow").apply {
+                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                        if (ctx.getActivity() == null) {
+                                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                        }
+                                                    }
+                                                    runCatching { (ctx.getActivity() ?: ctx).startActivity(chooser) }
+                                                } else {
+                                                    importBanner = "Не удалось подготовить .zip архив датасета."
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Поделиться .zip")
+                                    }
+                                    OutlinedButton(
+                                        enabled = datasetStats.totalCount > 0,
+                                        shape = RoundedCornerShape(16.dp),
+                                        onClick = {
+                                            val stamp = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                                            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                                                .addCategory(Intent.CATEGORY_OPENABLE)
+                                                .setType("application/zip")
+                                                .putExtra(Intent.EXTRA_TITLE, "typeflow_touch_dataset_$stamp.zip")
+                                            datasetSavePicker.launch(intent)
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("В файлы")
+                                    }
+                                }
+
+                                if (datasetStats.totalCount > 0) {
+                                    if (!confirmClearDataset) {
+                                        TextButton(
+                                            onClick = { confirmClearDataset = true },
+                                            modifier = Modifier.align(Alignment.End)
+                                        ) {
+                                            Text("Очистить буфер датасета")
+                                        }
+                                    } else {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.End,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            TextButton(onClick = { confirmClearDataset = false }) {
+                                                Text("Отмена")
+                                            }
+                                            TextButton(
+                                                onClick = {
+                                                    TouchDatasetCollector.clearAll(ctx)
+                                                    confirmClearDataset = false
+                                                    importBanner = "Буфер собранных траекторий очищен."
+                                                }
+                                            ) {
+                                                Text("Подтвердить очистку", color = MaterialTheme.colorScheme.error)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
 

@@ -514,7 +514,7 @@ class DictionaryFacilitatorImpl : DictionaryFacilitator {
         )
         val useNeuralExclusive = NeuralImeBridge.isReady() && NeuralImeBridge.supportsLocale(keyboard.mId.locale)
         if (useNeuralExclusive) {
-            val neuralSuggs = NeuralImeBridge.getSuggestions(composedData, ngramContext, keyboard)
+            val neuralSuggs = NeuralImeBridge.getSuggestions(composedData, ngramContext, keyboard, inputStyle)
             if (neuralSuggs.isNotEmpty() || composedData.mIsBatchMode) {
                 suggestionResults.addAll(neuralSuggs)
                 return suggestionResults
