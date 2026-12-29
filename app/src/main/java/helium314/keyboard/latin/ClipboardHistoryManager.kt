@@ -7,9 +7,12 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.ContentUris
 import android.content.Context
+import android.database.ContentObserver
 import android.graphics.Outline
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.text.InputType
@@ -64,20 +67,66 @@ class ClipboardHistoryManager(
     private val ingestedMediaStoreIds: MutableSet<Long> = Collections.synchronizedSet(HashSet())
     @Volatile
     private var mediaSyncRunning = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var mediaStoreObserver: ContentObserver? = null
+    private val mediaObserverRunnable = Runnable {
+        syncRecentMediaStoreScreenshotsAsync(retryAttempt = 0)
+    }
+
+    // RAM-only storage for sensitive clips (password managers: EXTRA_IS_SENSITIVE), 60-second TTL, 0 SQLite writes
+    @Volatile
+    private var ephemeralSensitiveText: String? = null
+    @Volatile
+    private var ephemeralSensitiveExpiresAt: Long = 0L
+
+    private fun isIncognitoActive(): Boolean {
+        return latinIME.mSettings.current?.mIncognitoModeEnabled == true
+    }
 
     fun onCreate() {
         clipboardManager = latinIME.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboardManager.addPrimaryClipChangedListener(this)
         clipboardDao = ClipboardDao.getInstance(latinIME)
+        registerLiveScreenshotObserver()
         if (latinIME.mSettings.current.mClipboardHistoryEnabled) {
             fetchPrimaryClip()
+            syncRecentMediaStoreScreenshotsAsync(retryAttempt = 0)
         }
     }
 
     fun onDestroy() {
+        mainHandler.removeCallbacks(mediaObserverRunnable)
+        unregisterLiveScreenshotObserver()
         if (this::clipboardManager.isInitialized) {
             clipboardManager.removePrimaryClipChangedListener(this)
         }
+    }
+
+    private fun registerLiveScreenshotObserver() {
+        if (mediaStoreObserver != null) return
+        val obs = object : ContentObserver(mainHandler) {
+            override fun onChange(selfChange: Boolean, uri: Uri?) {
+                if (latinIME.mSettings.current?.mClipboardHistoryEnabled != true) return
+                mainHandler.removeCallbacks(mediaObserverRunnable)
+                mainHandler.postDelayed(mediaObserverRunnable, 220L)
+            }
+        }
+        runCatching {
+            latinIME.contentResolver.registerContentObserver(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                true,
+                obs
+            )
+            mediaStoreObserver = obs
+        }.onFailure { e ->
+            Log.w(TAG, "Could not register MediaStore screenshot observer", e)
+        }
+    }
+
+    private fun unregisterLiveScreenshotObserver() {
+        val obs = mediaStoreObserver ?: return
+        mediaStoreObserver = null
+        runCatching { latinIME.contentResolver.unregisterContentObserver(obs) }
     }
 
     override fun onPrimaryClipChanged() {
@@ -169,6 +218,17 @@ class ClipboardHistoryManager(
                 // 2. Pure text item
                 val rawText = extractPureText(item, desc)?.trim() ?: ""
                 if (rawText.isNotEmpty()) {
+                    val isSens = runCatching { ClipboardManagerCompat.getClipSensitivity(desc) }.getOrNull() == true
+                    if (isSens) {
+                        if (idx == 0) {
+                            ephemeralSensitiveText = rawText
+                            ephemeralSensitiveExpiresAt = System.currentTimeMillis() + SENSITIVE_TTL_MILLIS
+                            dontShowCurrentSuggestion = false
+                            discoveredNewPrimary = true
+                        }
+                        continue
+                    }
+                    if (isIncognitoActive()) continue
                     if (idx == 0) {
                         val h = rawText.hashCode()
                         if (h != lastSyncedTextHash) {
@@ -179,7 +239,7 @@ class ClipboardHistoryManager(
                     }
                     val ts = maxOf(clipTs, System.currentTimeMillis() - idx * 50L)
                     clipboardDao?.addClip(ts, false, rawText)
-                } else if (idx == 0 && item.uri != null && desc != null && maySaveFromUri(item.uri, latinIME)) {
+                } else if (!isIncognitoActive() && idx == 0 && item.uri != null && desc != null && maySaveFromUri(item.uri, latinIME)) {
                     val ts = if (clipTs > 0L) clipTs else System.currentTimeMillis()
                     clipboardDao?.addClipUri(ts, false, item.uri, desc, latinIME)
                 }
@@ -191,19 +251,26 @@ class ClipboardHistoryManager(
     }
 
     /**
-     * Samsung One UI saves Power+VolDown screenshots directly to MediaStore (`Pictures/Screenshots` / `DCIM/Screenshots`)
-     * without always writing to Android's system ClipboardManager. When media permission is granted,
-     * automatically ingest fresh screenshots taken within the last 15 minutes!
+     * Samsung One UI & Android 11-16 save Power+VolDown screenshots directly to MediaStore
+     * (`Pictures/Screenshots` / `DCIM/Screenshots`) with `IS_PENDING = 1` for ~250-600ms while flushing PNG bytes.
+     * Waits for `IS_PENDING == 0` with automatic backoff retries and never blacklists pending IDs!
      */
-    fun syncRecentMediaStoreScreenshotsAsync(onIngestedOnUi: (() -> Unit)? = null) {
-        if (mediaSyncRunning || !ClipboardPermissionActivity.hasMediaImagesPermission(latinIME)) return
+    fun syncRecentMediaStoreScreenshotsAsync(retryAttempt: Int = 0, onIngestedOnUi: (() -> Unit)? = null) {
+        if (isIncognitoActive() || !ClipboardPermissionActivity.hasMediaImagesPermission(latinIME)) return
         val saveUriData = latinIME.prefs().getBoolean(Settings.PREF_CLIPBOARD_USE_FILES, Defaults.PREF_CLIPBOARD_USE_FILES)
         if (!saveUriData) return
+        if (mediaSyncRunning) {
+            if (retryAttempt <= 5) {
+                mainHandler.postDelayed({ syncRecentMediaStoreScreenshotsAsync(retryAttempt + 1, onIngestedOnUi) }, 300L)
+            }
+            return
+        }
 
         mediaSyncRunning = true
         ExecutorUtils.getBackgroundExecutor(ExecutorUtils.KEYBOARD).execute {
             var addedAny = false
             var addedFreshForBar = false
+            var sawPendingScreenshot = false
             try {
                 val nowMs = System.currentTimeMillis()
                 val minDateAddedSec = (nowMs / 1000L) - 900L // last 15 minutes
@@ -212,45 +279,70 @@ class ClipboardHistoryManager(
                     add(MediaStore.Images.Media.DISPLAY_NAME)
                     add(MediaStore.Images.Media.MIME_TYPE)
                     add(MediaStore.Images.Media.DATE_ADDED)
+                    add(MediaStore.Images.Media.SIZE)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         add(MediaStore.Images.Media.RELATIVE_PATH)
+                        add(MediaStore.MediaColumns.IS_PENDING)
                     }
                 }.toTypedArray()
 
-                latinIME.contentResolver.query(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                    projection,
-                    "${MediaStore.Images.Media.DATE_ADDED} >= ?",
-                    arrayOf(minDateAddedSec.toString()),
-                    "${MediaStore.Images.Media.DATE_ADDED} DESC"
-                )?.use { cursor ->
-                    var inspected = 0
-                    while (cursor.moveToNext() && inspected < 5) {
-                        inspected++
-                        val mediaId = cursor.getLong(0)
-                        if (mediaId in ingestedMediaStoreIds) continue
-                        val displayName = cursor.getString(1).orEmpty()
-                        val mime = cursor.getString(2)?.takeIf { it.startsWith("image/", true) } ?: "image/png"
-                        val dateAddedSec = cursor.getLong(3)
-                        val relPath = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && cursor.columnCount > 4) {
-                            cursor.getString(4).orEmpty()
-                        } else ""
+                val bundleSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                val cursor = if (bundleSupported) {
+                    val queryArgs = android.os.Bundle().apply {
+                        putString(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION, "${MediaStore.Images.Media.DATE_ADDED} >= ?")
+                        putStringArray(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, arrayOf(minDateAddedSec.toString()))
+                        putString(android.content.ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "${MediaStore.Images.Media.DATE_ADDED} DESC")
+                        putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
+                    }
+                    latinIME.contentResolver.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, projection, queryArgs, null)
+                } else {
+                    latinIME.contentResolver.query(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        projection,
+                        "${MediaStore.Images.Media.DATE_ADDED} >= ?",
+                        arrayOf(minDateAddedSec.toString()),
+                        "${MediaStore.Images.Media.DATE_ADDED} DESC"
+                    )
+                }
 
-                        val isPartialUserSelected = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-                            androidx.core.content.ContextCompat.checkSelfPermission(
-                                latinIME,
-                                android.Manifest.permission.READ_MEDIA_IMAGES
-                            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                cursor?.use { c ->
+                    var inspected = 0
+                    while (c.moveToNext() && inspected < 6) {
+                        inspected++
+                        val mediaId = c.getLong(0)
+                        if (mediaId in ingestedMediaStoreIds) continue
+                        val displayName = c.getString(1).orEmpty()
+                        val mime = c.getString(2)?.takeIf { it.startsWith("image/", true) } ?: "image/png"
+                        val dateAddedSec = c.getLong(3)
+                        val fileSize = if (!c.isNull(4)) c.getLong(4) else 0L
+                        val relPath = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && c.columnCount > 5) {
+                            c.getString(5).orEmpty()
+                        } else ""
+                        val isPending = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && c.columnCount > 6 && !c.isNull(6)) {
+                            c.getInt(6) != 0
+                        } else false
+
+                        val isPartialUserSelected = ClipboardPermissionActivity.hasPartialOnlyMediaPermission(latinIME)
                         val looksLikeScreenshot = isPartialUserSelected ||
                             displayName.contains("screenshot", ignoreCase = true) ||
                             displayName.contains("скриншот", ignoreCase = true) ||
+                            displayName.contains("screen_shot", ignoreCase = true) ||
+                            displayName.contains("снимок", ignoreCase = true) ||
                             relPath.contains("screenshot", ignoreCase = true) ||
-                            relPath.contains("скриншот", ignoreCase = true)
+                            relPath.contains("скриншот", ignoreCase = true) ||
+                            relPath.contains("captures", ignoreCase = true)
                         if (!looksLikeScreenshot) continue
 
-                        ingestedMediaStoreIds.add(mediaId)
+                        if (isPending || fileSize <= 0L) {
+                            // Still flushing PNG to disk — do NOT blacklist `mediaId`, schedule fast retry!
+                            if (nowMs - (dateAddedSec * 1000L) <= 30_000L) {
+                                sawPendingScreenshot = true
+                            }
+                            continue
+                        }
+
                         val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediaId)
-                        val tsMs = if (dateAddedSec > 0L) minOf(nowMs, dateAddedSec * 1000L) else nowMs
+                        val tsMs = if (dateAddedSec > 0L) minOf(nowMs, maxOf(dateAddedSec * 1000L, nowMs - 5_000L)) else nowMs
                         val saved = clipboardDao?.addClipUri(
                             tsMs,
                             false,
@@ -259,10 +351,13 @@ class ClipboardHistoryManager(
                             latinIME
                         )
                         if (saved != null) {
+                            ingestedMediaStoreIds.add(mediaId)
                             addedAny = true
                             if (nowMs - tsMs <= RECENT_TIME_MILLIS) {
                                 addedFreshForBar = true
                             }
+                        } else if (nowMs - (dateAddedSec * 1000L) <= 15_000L) {
+                            sawPendingScreenshot = true
                         }
                     }
                 }
@@ -274,13 +369,26 @@ class ClipboardHistoryManager(
                     latinIME.mHandler.post {
                         if (addedFreshForBar) {
                             dontShowCurrentSuggestion = false
-                            latinIME.mHandler.postResumeSuggestions(false)
+                            if (!latinIME.mInputLogic.isComposingWord) {
+                                latinIME.setNeutralSuggestionStrip()
+                            } else {
+                                latinIME.mHandler.postResumeSuggestions(false)
+                            }
                         }
                         onIngestedOnUi?.invoke()
                     }
                 }
+                if (sawPendingScreenshot && retryAttempt < 7) {
+                    mainHandler.postDelayed({
+                        syncRecentMediaStoreScreenshotsAsync(retryAttempt + 1, onIngestedOnUi)
+                    }, 380L)
+                }
             }
         }
+    }
+
+    fun syncRecentMediaStoreScreenshotsAsync(onIngestedOnUi: (() -> Unit)?) {
+        syncRecentMediaStoreScreenshotsAsync(retryAttempt = 0, onIngestedOnUi = onIngestedOnUi)
     }
 
     private fun fetchPrimaryClip() {
@@ -291,6 +399,17 @@ class ClipboardHistoryManager(
         val description = clipData.description
         val rawTs = ClipboardManagerCompat.getClipTimestamp(clipData)
         val timeStamp = maxOf(rawTs, System.currentTimeMillis())
+
+        val isSens = runCatching { ClipboardManagerCompat.getClipSensitivity(description) }.getOrNull() == true
+        if (isSens) {
+            val secret = extractPureText(clipItem, description)?.takeIf { it.isNotBlank() }
+            if (secret != null) {
+                ephemeralSensitiveText = secret
+                ephemeralSensitiveExpiresAt = System.currentTimeMillis() + SENSITIVE_TTL_MILLIS
+            }
+            return
+        }
+        if (isIncognitoActive()) return
 
         val imgUri = extractImageUri(clipItem, description)
         if (imgUri != null) {
@@ -458,9 +577,16 @@ class ClipboardHistoryManager(
         }
 
         val hasImage = recentImageEntry != null || (primaryImgUri != null && now - clipTs <= RECENT_TIME_MILLIS)
-        val pureText = if (!hasImage && clipItem != null && now - clipTs <= RECENT_TIME_MILLIS) {
-            extractPureText(clipItem, clipDesc)
+        val activeEphemeralSecret = ephemeralSensitiveText?.takeIf { now < ephemeralSensitiveExpiresAt }
+        if (ephemeralSensitiveText != null && now >= ephemeralSensitiveExpiresAt) {
+            ephemeralSensitiveText = null
+        }
+        val pureText = if (!hasImage) {
+            activeEphemeralSecret ?: if (clipItem != null && now - clipTs <= RECENT_TIME_MILLIS) {
+                extractPureText(clipItem, clipDesc)
+            } else null
         } else null
+        val isEphemeralSecret = !hasImage && activeEphemeralSecret != null && pureText == activeEphemeralSecret
         val hasText = !pureText.isNullOrBlank()
         if (!hasText && !hasImage) return null
 
@@ -520,7 +646,14 @@ class ClipboardHistoryManager(
 
             val smartDisplay: String
             val leadingDrawable: android.graphics.drawable.Drawable?
-            if (otpCode != null) {
+            if (isEphemeralSecret) {
+                smartDisplay = "••••••••"
+                leadingDrawable = TypeFlowVectorIconDrawable(
+                    TypeFlowVectorIconDrawable.Kind.KEY_CODE,
+                    colors.get(ColorType.CLIPBOARD_PIN),
+                    iconSize
+                )
+            } else if (otpCode != null) {
                 textToCommit = otpCode
                 smartDisplay = if (isClipSensitive(inputType)) "Код " + "•".repeat(otpCode.length) else "Код $otpCode"
                 leadingDrawable = TypeFlowVectorIconDrawable(
@@ -529,7 +662,9 @@ class ClipboardHistoryManager(
                     iconSize
                 )
             } else if (singleLine.matches(URL_CLIP_REGEX)) {
-                smartDisplay = formatCompactUrlChip(singleLine)
+                val cleanedUrl = cleanTrackingUrl(singleLine)
+                textToCommit = cleanedUrl
+                smartDisplay = formatCompactUrlChip(cleanedUrl)
                 leadingDrawable = TypeFlowVectorIconDrawable(
                     TypeFlowVectorIconDrawable.Kind.LINK_CHAIN,
                     iconColor,
@@ -565,6 +700,7 @@ class ClipboardHistoryManager(
         }
 
         val capturedImgEntry = recentImageEntry
+        val usedOtpRawText = if (!hasImage && !isEphemeralSecret && extractOtpCode(textToCommit) != null) pureText else null
         val onClickListener = View.OnClickListener {
             dontShowCurrentSuggestion = true
             if (hasImage) {
@@ -575,7 +711,17 @@ class ClipboardHistoryManager(
                         Constants.NOT_A_COORDINATE, Constants.NOT_A_COORDINATE, false))
                 }
             } else {
+                if (isEphemeralSecret) {
+                    ephemeralSensitiveText = null
+                    ephemeralSensitiveExpiresAt = 0L
+                }
                 latinIME.onTextInput(textToCommit)
+                // Auto-purge unpinned one-time SMS/OTP clip shortly after single-use paste
+                if (usedOtpRawText != null) {
+                    mainHandler.postDelayed({
+                        clipboardDao?.purgeMatchingUnpinnedOtp(usedOtpRawText)
+                    }, 30_000L)
+                }
             }
             AudioAndHapticFeedbackManager.getInstance().performHapticAndAudioFeedback(KeyCode.NOT_SPECIFIED, it, HapticEvent.KEY_PRESS)
             binding.root.isGone = true
@@ -628,6 +774,31 @@ class ClipboardHistoryManager(
         private var dontShowCurrentSuggestion: Boolean = false
 
         const val RECENT_TIME_MILLIS = 3 * 60 * 1000L // 3 minutes (for inline clipboard chip)
+        const val SENSITIVE_TTL_MILLIS = 60 * 1000L   // 60 seconds RAM-only TTL for password manager clips
+
+        private val TRACKING_QUERY_PARAMS = setOf(
+            "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id", "utm_referrer",
+            "yclid", "ymclid", "ysclid", "fbclid", "gclid", "dclid", "msclkid", "twclid", "ttclid",
+            "igshid", "igsh", "_openstat", "spm", "scm", "aff_fcid", "aff_fsk", "aff_platform",
+            "aff_trace_key", "share_id", "ref_src", "ref_url", "si"
+        )
+
+        @JvmStatic
+        fun cleanTrackingUrl(rawUrl: String): String {
+            val trimmed = rawUrl.trim()
+            if (!trimmed.startsWith("http://", true) && !trimmed.startsWith("https://", true)) return trimmed
+            return runCatching {
+                val u = Uri.parse(trimmed)
+                if (u.isOpaque || u.encodedQuery.isNullOrEmpty()) return@runCatching trimmed
+                val pairs = u.encodedQuery!!.split('&')
+                val kept = pairs.filter { kv ->
+                    val key = Uri.decode(kv.substringBefore('=')).lowercase()
+                    key.isNotEmpty() && !key.startsWith("utm_") && key !in TRACKING_QUERY_PARAMS
+                }
+                if (kept.size == pairs.size) return@runCatching trimmed
+                u.buildUpon().encodedQuery(if (kept.isEmpty()) null else kept.joinToString("&")).build().toString()
+            }.getOrDefault(trimmed)
+        }
 
         private val PURE_DIGITS_OTP_REGEX = Regex("^\\d{4,8}$")
         private val OTP_KEYWORD_REGEX = Regex(

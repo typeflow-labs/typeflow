@@ -305,10 +305,24 @@ class ClipboardHistoryView @JvmOverloads constructor(
             }
         }
 
-        previewActions.addView(makeActionPill("← Назад", primary = false, weight = 0.9f) {
+        previewActions.addView(makeActionPill("← Назад", primary = false, weight = 0.85f) {
             closePreviewOverlay()
         })
-        previewActions.addView(makeActionPill(if (entry.isPinned) "Открепить" else "Закрепить", primary = false, weight = 1.05f) {
+        val rawTrimmed = entry.text?.trim().orEmpty()
+        val cleanedLink = if (entry.filename == null && (rawTrimmed.startsWith("http://", true) || rawTrimmed.startsWith("https://", true))) {
+            ClipboardHistoryManager.cleanTrackingUrl(rawTrimmed)
+        } else rawTrimmed
+        if (cleanedLink.isNotEmpty() && cleanedLink != rawTrimmed) {
+            previewActions.addView(makeActionPill("Чистая ссылка", primary = false, weight = 1.15f) {
+                if (ClipboardDao.getInstance(context)?.replaceTextById(entry.id, cleanedLink) == true) {
+                    previewText.text = cleanedLink
+                    clipboardAdapter.reloadAndNotify()
+                    val refreshed = clipboardHistoryManager.getHistoryEntryContent(entry.id)
+                    if (refreshed != null) rebuildPreviewActions(refreshed)
+                }
+            })
+        }
+        previewActions.addView(makeActionPill(if (entry.isPinned) "Открепить" else "Закрепить", primary = false, weight = 1.0f) {
             clipboardHistoryManager.toggleClipPinned(entry.id)
             clipboardAdapter.reloadAndNotify()
             val refreshed = clipboardHistoryManager.getHistoryEntryContent(entry.id)
@@ -390,13 +404,14 @@ class ClipboardHistoryView @JvmOverloads constructor(
             filterBar.addView(chip)
         }
 
-        if (!ClipboardPermissionActivity.hasMediaImagesPermission(context)) {
+        if (!ClipboardPermissionActivity.hasFullMediaImagesPermission(context)) {
+            val isPartial = ClipboardPermissionActivity.hasPartialOnlyMediaPermission(context)
             val iconSize = 13.dpToPx(resources)
             val camVec = TypeFlowVectorIconDrawable(TypeFlowVectorIconDrawable.Kind.PHOTO_FRAME, accent, iconSize).apply {
                 setBounds(0, 0, iconSize, iconSize)
             }
             val screenshotPermChip = TextView(context).apply {
-                text = "Скриншоты"
+                text = if (isPartial) "Авто-скриншоты" else "Скриншоты"
                 compoundDrawablePadding = 5.dpToPx(resources)
                 setCompoundDrawablesRelative(camVec, null, null, null)
                 gravity = Gravity.CENTER

@@ -11,6 +11,7 @@ import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import androidx.core.database.getStringOrNull
 import helium314.keyboard.latin.ClipboardHistoryEntry
+import helium314.keyboard.latin.ClipboardHistoryManager
 import helium314.keyboard.latin.common.FileUtils
 import helium314.keyboard.latin.settings.Defaults
 import helium314.keyboard.latin.settings.Settings
@@ -270,6 +271,27 @@ class ClipboardDao private constructor(private val db: Database) {
         entries.forEach { if (it.filename != null) File(clipFilesDir, it.filename).delete() }
     }
 
+    fun purgeMatchingUnpinnedOtp(rawText: String) = synchronized(this) {
+        val trimmed = rawText.trim()
+        val toRemove = cache.filter { !it.isPinned && it.filename == null && it.text?.trim() == trimmed }
+        if (toRemove.isNotEmpty()) {
+            delete(toRemove)
+            listener?.onClipsChanged()
+        }
+    }
+
+    fun replaceTextById(id: Long, newText: String): Boolean = synchronized(this) {
+        val idx = cache.indexOfFirst { it.id == id }
+        if (idx < 0 || cache[idx].filename != null) return@synchronized false
+        val old = cache[idx]
+        val updated = ClipboardHistoryEntry(old.id, old.timeStamp, old.isPinned, newText, null, null)
+        cache[idx] = updated
+        val cv = ContentValues(1).apply { put(COLUMN_TEXT, newText) }
+        db.writableDatabase.update(TABLE, cv, "$COLUMN_ID = ${old.id}", null)
+        listener?.onClipsChanged()
+        true
+    }
+
     fun clearOldClips(now: Boolean = false) {
         if (listener != null)
             return // never clear when clipboard is visible
@@ -277,9 +299,22 @@ class ClipboardDao private constructor(private val db: Database) {
             return
 
         lastClearOldClips = SystemClock.elapsedRealtime()
+        val nowMs = System.currentTimeMillis()
+
+        // Always auto-expire unpinned one-time SMS/OTP codes older than 3 minutes so dead codes don't pile up
+        val otpMinTime = nowMs - 3 * 60 * 1000L
+        val expiredOtps = cache.filter { entry ->
+            !entry.isPinned && entry.filename == null && entry.timeStamp < otpMinTime &&
+                !entry.text.isNullOrBlank() &&
+                ClipboardHistoryManager.extractOtpCode(entry.text.replace(Regex("\\s+"), " ").trim()) != null
+        }
+        if (expiredOtps.isNotEmpty()) {
+            delete(expiredOtps)
+        }
+
         val retentionTime = Settings.getValues()?.mClipboardHistoryRetentionTime ?: 121L
         if (retentionTime > 120) return
-        val minTime = System.currentTimeMillis() - retentionTime * 60 * 1000L
+        val minTime = nowMs - retentionTime * 60 * 1000L
         val toRemove = cache.filter { it.timeStamp < minTime && !it.isPinned }
         delete(toRemove)
     }

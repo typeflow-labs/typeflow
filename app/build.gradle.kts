@@ -1,4 +1,5 @@
 import com.android.build.api.variant.ApplicationVariant
+import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -6,20 +7,43 @@ plugins {
     kotlin("plugin.compose") version "2.4.0"
 }
 
+val releaseKeystoreProps = Properties()
+val releaseKeystorePropsFile = rootProject.file("keystore.properties")
+val hasReleaseKeystore = if (releaseKeystorePropsFile.isFile) {
+    releaseKeystorePropsFile.inputStream().use { releaseKeystoreProps.load(it) }
+    rootProject.file(releaseKeystoreProps.getProperty("storeFile", "")).isFile
+} else {
+    false
+}
+
 android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "helium314.keyboard"
+        applicationId = "com.typeflow.keyboard"
         minSdk = 24
         targetSdk = 37
-        versionCode = 4320
-        versionName = "4.3-typeflow-v1.7.1"
+        versionCode = 4400
+        versionName = "1.8.0"
         ndk {
             abiFilters.clear()
             abiFilters.addAll(listOf("arm64-v8a"))
         }
         proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+    }
+
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("typeflowRelease") {
+                storeFile = rootProject.file(releaseKeystoreProps.getProperty("storeFile"))
+                storePassword = releaseKeystoreProps.getProperty("storePassword")
+                keyAlias = releaseKeystoreProps.getProperty("keyAlias")
+                keyPassword = releaseKeystoreProps.getProperty("keyPassword")
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
     }
 
     buildTypes {
@@ -28,12 +52,18 @@ android {
             isShrinkResources = false
             isDebuggable = false
             isJniDebuggable = false
+            if (hasReleaseKeystore) {
+                signingConfig = signingConfigs.getByName("typeflowRelease")
+            }
         }
         create("nouserlib") { // same as release, but does not allow the user to provide a library
             isMinifyEnabled = true
             isShrinkResources = false
             isDebuggable = false
             isJniDebuggable = false
+            if (hasReleaseKeystore) {
+                signingConfig = signingConfigs.getByName("typeflowRelease")
+            }
         }
         debug {
             // "normal" debug has minify for smaller APK to fit the GitHub 25 MB limit when zipped
@@ -56,16 +86,20 @@ android {
             //isDefault = true // would be nice as default, but breaks unit test handling in Android Studio
         }
 
+        val unusedForeignDicts = listOf(
+            "main_bg.dict", "main_bn.dict", "main_de.dict", "main_el.dict",
+            "main_en-GB.dict", "bn-khipro.mim",
+            "main_es.dict", "main_fr.dict", "main_hu.dict", "main_it.dict",
+            "main_nl.dict", "main_pl.dict", "main_pt-BR.dict", "main_pt-PT.dict",
+            "main_ro.dict", "main_sv.dict", "main_tr.dict"
+        )
+
         androidComponents.onVariants { variant: ApplicationVariant ->
-            if (variant.buildType == "debug") {
+            if (variant.buildType == "release" || variant.buildType == "nouserlib" || variant.buildType == "debug") {
                 // Keep only RU & EN stock fallback dicts; exclude unused foreign dicts to keep APK lean!
-                variant.androidResources.ignoreAssetsPatterns = listOf(
-                    "main_bg.dict", "main_bn.dict", "main_de.dict", "main_el.dict",
-                    "main_en-GB.dict", "bn-khipro.mim",
-                    "main_es.dict", "main_fr.dict", "main_hu.dict", "main_it.dict",
-                    "main_nl.dict", "main_pl.dict", "main_pt-BR.dict", "main_pt-PT.dict",
-                    "main_ro.dict", "main_sv.dict", "main_tr.dict"
-                )
+                variant.androidResources.ignoreAssetsPatterns = unusedForeignDicts
+            }
+            if (variant.buildType == "debug") {
                 variant.proguardFiles = emptyList()
                 //noinspection ProguardAndroidTxtUsage we intentionally use the "normal" file here
                 variant.proguardFiles.add(project.layout.buildDirectory.file(project.buildFile.parent + "/dontoptimize.pro"))

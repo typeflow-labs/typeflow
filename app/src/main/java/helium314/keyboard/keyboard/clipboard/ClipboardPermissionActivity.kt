@@ -17,12 +17,15 @@ import androidx.core.content.ContextCompat
  */
 class ClipboardPermissionActivity : Activity() {
 
+    private var hadPartialBeforeRequest = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (hasMediaImagesPermission(this)) {
+        if (hasFullMediaImagesPermission(this)) {
             finish()
             return
         }
+        hadPartialBeforeRequest = hasPartialOnlyMediaPermission(this)
         val perms = when {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
                 Manifest.permission.READ_MEDIA_IMAGES,
@@ -44,6 +47,22 @@ class ClipboardPermissionActivity : Activity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (!hasFullMediaImagesPermission(this) && hadPartialBeforeRequest) {
+            runCatching {
+                android.widget.Toast.makeText(
+                    applicationContext,
+                    "Выберите «Разрешить всегда» в разделе «Фото и видео» для автозахвата скриншотов",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+                val settingsIntent = Intent(
+                    android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.fromParts("package", packageName, null)
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(settingsIntent)
+            }
+        }
         finish()
         @Suppress("DEPRECATION")
         overridePendingTransition(0, 0)
@@ -53,19 +72,24 @@ class ClipboardPermissionActivity : Activity() {
         private const val REQ_CODE_MEDIA = 4317
 
         @JvmStatic
-        fun hasMediaImagesPermission(context: Context): Boolean {
-            return when {
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
-                    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
-                        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
-                }
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
-                    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
-                }
-                else -> {
-                    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
-                }
+        fun hasFullMediaImagesPermission(context: Context): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+            } else {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
             }
+        }
+
+        @JvmStatic
+        fun hasPartialOnlyMediaPermission(context: Context): Boolean {
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+        }
+
+        @JvmStatic
+        fun hasMediaImagesPermission(context: Context): Boolean {
+            return hasFullMediaImagesPermission(context) || hasPartialOnlyMediaPermission(context)
         }
 
         @JvmStatic

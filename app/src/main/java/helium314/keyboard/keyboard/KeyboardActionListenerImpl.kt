@@ -174,22 +174,34 @@ class KeyboardActionListenerImpl(private val latinIME: LatinIME, private val inp
                         android.content.ClipDescription.compareMimeTypes(editorMime, clipMime)
                 }
         }
+        if (editorInfo != null) {
+            val pkg = editorInfo.packageName
+            if (!pkg.isNullOrBlank()) {
+                runCatching {
+                    latinIME.grantUriPermission(
+                        pkg,
+                        content.contentUri,
+                        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+            }
+            runCatching { content.requestPermission() }
+        }
         if (mimeAccepted && editorInfo != null) {
             if (connection.commitContent(content, editorInfo)) {
                 return
             }
         }
         // Fallback: works in editors that accept KEYCODE_PASTE from primaryClip without declaring contentMimeTypes
-        if (editorMimeTypes.isEmpty() || !mimeAccepted) {
-            val inputType = editorInfo?.inputType ?: InputType.TYPE_NULL
-            val isPasswordOrNumeric = helium314.keyboard.latin.utils.InputTypeUtils.isPasswordInputType(inputType) ||
-                helium314.keyboard.latin.utils.InputTypeUtils.isNumberInputType(inputType)
-            if (isPasswordOrNumeric) {
-                keyboardSwitcher.showToast("Поле не поддерживает изображения", true)
-                return
-            }
-            latinIME.clipboardHistoryManager.pasteWithoutChangingClips(content)
+        val inputType = editorInfo?.inputType ?: InputType.TYPE_NULL
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        val isPasswordOrNumeric = helium314.keyboard.latin.utils.InputTypeUtils.isPasswordInputType(inputType) ||
+            helium314.keyboard.latin.utils.InputTypeUtils.isNumberInputType(inputType)
+        if (isPasswordOrNumeric || variation == InputType.TYPE_TEXT_VARIATION_URI) {
+            keyboardSwitcher.showToast("Поле не поддерживает изображения", true)
+            return
         }
+        latinIME.clipboardHistoryManager.pasteWithoutChangingClips(content)
     }
 
     override fun onStartBatchInput() = latinIME.onStartBatchInput()
