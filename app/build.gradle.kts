@@ -13,8 +13,8 @@ android {
         applicationId = "helium314.keyboard"
         minSdk = 24
         targetSdk = 37
-        versionCode = 4319
-        versionName = "4.3-typeflow-v1.7"
+        versionCode = 4320
+        versionName = "4.3-typeflow-v1.7.1"
         ndk {
             abiFilters.clear()
             abiFilters.addAll(listOf("arm64-v8a"))
@@ -39,6 +39,7 @@ android {
             // "normal" debug has minify for smaller APK to fit the GitHub 25 MB limit when zipped
             // and for better performance in case users want to install a debug APK
             isMinifyEnabled = true
+            isDebuggable = false
             isJniDebuggable = false
             applicationIdSuffix = ".debug"
         }
@@ -60,6 +61,7 @@ android {
                 // Keep only RU & EN stock fallback dicts; exclude unused foreign dicts to keep APK lean!
                 variant.androidResources.ignoreAssetsPatterns = listOf(
                     "main_bg.dict", "main_bn.dict", "main_de.dict", "main_el.dict",
+                    "main_en-GB.dict", "bn-khipro.mim",
                     "main_es.dict", "main_fr.dict", "main_hu.dict", "main_it.dict",
                     "main_nl.dict", "main_pl.dict", "main_pt-BR.dict", "main_pt-PT.dict",
                     "main_ro.dict", "main_sv.dict", "main_tr.dict"
