@@ -2353,6 +2353,33 @@ public final class InputLogic {
         }
     }
 
+    public void commitSlashSnippet(@NonNull final String activeQueryAfterSlash, @NonNull final String expansionText) {
+        if (expansionText.isEmpty()) return;
+        mConnection.beginBatchEdit();
+        try {
+            mConnection.finishComposingText();
+            mWordComposer.reset();
+            final int maxLookback = Math.max(8, activeQueryAfterSlash.length() + 4);
+            final CharSequence before = mConnection.getTextBeforeCursor(maxLookback, 0);
+            int deleteCount = 0;
+            if (before != null && before.length() > 0) {
+                final String s = before.toString();
+                final int slashPos = s.lastIndexOf('/');
+                if (slashPos >= 0) {
+                    deleteCount = s.length() - slashPos;
+                }
+            }
+            if (deleteCount > 0) {
+                mConnection.deleteTextBeforeCursor(deleteCount);
+            }
+            mConnection.commitText(expansionText, 1);
+            mLastComposedWord.deactivate();
+            mSpaceState = SpaceState.NONE;
+        } finally {
+            mConnection.endBatchEdit();
+        }
+    }
+
     /**
      * Commit the current auto-correction.
      * <p>

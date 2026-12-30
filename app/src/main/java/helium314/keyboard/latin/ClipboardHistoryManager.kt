@@ -22,7 +22,10 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.inputmethod.EditorInfo
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.core.view.inputmethod.InputContentInfoCompat
 import androidx.core.view.isGone
 import androidx.core.view.isVisible
@@ -33,6 +36,7 @@ import helium314.keyboard.keyboard.KeyboardTypeface
 import helium314.keyboard.keyboard.TypeFlowVectorIconDrawable
 import helium314.keyboard.keyboard.buildOneUi9FrostedGlassDrawable
 import helium314.keyboard.keyboard.clipboard.ClipboardPermissionActivity
+import helium314.keyboard.keyboard.clipboard.ClipboardSlashSnippets
 import helium314.keyboard.keyboard.internal.KeyboardIconsSet
 import helium314.keyboard.keyboard.internal.keyboard_parser.floris.KeyCode
 import helium314.keyboard.latin.common.ColorType
@@ -63,7 +67,12 @@ class ClipboardHistoryManager(
     private var clipboardDao: ClipboardDao? = null
     private var tempPrimaryClip = false
     private var lastSyncedTextHash: Int = 0
+    private var lastObservedPrimaryText: String? = null
+    private var lastObservedPrimaryClipTs: Long = -1L
     private var lastSyncedImageKey: String = ""
+    @Volatile
+    private var lastFreshScreenshotId: Long = -1L
+    private var dismissedSlashToken: String? = null
     private val ingestedMediaStoreIds: MutableSet<Long> = Collections.synchronizedSet(HashSet())
     @Volatile
     private var mediaSyncRunning = false
@@ -231,13 +240,24 @@ class ClipboardHistoryManager(
                     if (isIncognitoActive()) continue
                     if (idx == 0) {
                         val h = rawText.hashCode()
+                        val alreadyObservedSameClip = (rawText == lastObservedPrimaryText) &&
+                            (clipTs <= 0L || clipTs == lastObservedPrimaryClipTs)
+                        if (alreadyObservedSameClip) {
+                            // CRITICAL FIX: Do NOT re-bump unchanged primaryClip text to `System.currentTimeMillis()`
+                            // on every input focus change — otherwise stale copied text jumps ahead of fresh MediaStore
+                            // screenshots (`DATE_ADDED` in seconds) and suppresses the inline screenshot paste chip!
+                            continue
+                        }
+                        lastObservedPrimaryText = rawText
+                        lastObservedPrimaryClipTs = clipTs
                         if (h != lastSyncedTextHash) {
                             lastSyncedTextHash = h
+                            lastFreshScreenshotId = -1L
                             dontShowCurrentSuggestion = false
                             discoveredNewPrimary = true
                         }
                     }
-                    val ts = maxOf(clipTs, System.currentTimeMillis() - idx * 50L)
+                    val ts = if (clipTs > 0L) clipTs else (System.currentTimeMillis() - idx * 50L)
                     clipboardDao?.addClip(ts, false, rawText)
                 } else if (!isIncognitoActive() && idx == 0 && item.uri != null && desc != null && maySaveFromUri(item.uri, latinIME)) {
                     val ts = if (clipTs > 0L) clipTs else System.currentTimeMillis()
@@ -280,6 +300,7 @@ class ClipboardHistoryManager(
                     add(MediaStore.Images.Media.MIME_TYPE)
                     add(MediaStore.Images.Media.DATE_ADDED)
                     add(MediaStore.Images.Media.SIZE)
+                    add(MediaStore.Images.Media.DATE_MODIFIED)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         add(MediaStore.Images.Media.RELATIVE_PATH)
                         add(MediaStore.MediaColumns.IS_PENDING)
@@ -313,36 +334,54 @@ class ClipboardHistoryManager(
                         if (mediaId in ingestedMediaStoreIds) continue
                         val displayName = c.getString(1).orEmpty()
                         val mime = c.getString(2)?.takeIf { it.startsWith("image/", true) } ?: "image/png"
-                        val dateAddedSec = c.getLong(3)
+                        val rawDateAdded = c.getLong(3)
                         val fileSize = if (!c.isNull(4)) c.getLong(4) else 0L
-                        val relPath = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && c.columnCount > 5) {
-                            c.getString(5).orEmpty()
+                        val rawDateModified = if (c.columnCount > 5 && !c.isNull(5)) c.getLong(5) else 0L
+                        val relPath = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && c.columnCount > 6) {
+                            c.getString(6).orEmpty()
                         } else ""
-                        val isPending = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && c.columnCount > 6 && !c.isNull(6)) {
-                            c.getInt(6) != 0
+                        val isPending = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && c.columnCount > 7 && !c.isNull(7)) {
+                            c.getInt(7) != 0
                         } else false
+
+                        val dateAddedMs = if (rawDateAdded > 10_000_000_000L) rawDateAdded else rawDateAdded * 1000L
+                        val dateModMs = if (rawDateModified > 10_000_000_000L) rawDateModified else rawDateModified * 1000L
+                        val effectiveEventMs = maxOf(dateAddedMs, dateModMs).takeIf { it > 0L } ?: nowMs
 
                         val isPartialUserSelected = ClipboardPermissionActivity.hasPartialOnlyMediaPermission(latinIME)
                         val looksLikeScreenshot = isPartialUserSelected ||
                             displayName.contains("screenshot", ignoreCase = true) ||
                             displayName.contains("скриншот", ignoreCase = true) ||
                             displayName.contains("screen_shot", ignoreCase = true) ||
+                            displayName.contains("screencapture", ignoreCase = true) ||
+                            displayName.contains("screen_capture", ignoreCase = true) ||
+                            displayName.contains("smartselect", ignoreCase = true) ||
+                            displayName.contains("smart_select", ignoreCase = true) ||
+                            displayName.contains("aiselect", ignoreCase = true) ||
+                            displayName.contains("ai_select", ignoreCase = true) ||
                             displayName.contains("снимок", ignoreCase = true) ||
                             relPath.contains("screenshot", ignoreCase = true) ||
                             relPath.contains("скриншот", ignoreCase = true) ||
+                            relPath.contains("smartselect", ignoreCase = true) ||
                             relPath.contains("captures", ignoreCase = true)
                         if (!looksLikeScreenshot) continue
 
                         if (isPending || fileSize <= 0L) {
                             // Still flushing PNG to disk — do NOT blacklist `mediaId`, schedule fast retry!
-                            if (nowMs - (dateAddedSec * 1000L) <= 30_000L) {
+                            if (nowMs - effectiveEventMs <= 35_000L) {
                                 sawPendingScreenshot = true
                             }
                             continue
                         }
 
                         val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediaId)
-                        val tsMs = if (dateAddedSec > 0L) minOf(nowMs, maxOf(dateAddedSec * 1000L, nowMs - 5_000L)) else nowMs
+                        val isVeryFresh = (nowMs - effectiveEventMs) in -5_000L..90_000L
+                        val latestOtherTs = clipboardDao?.latestNonPinnedTimestamp() ?: 0L
+                        val tsMs = when {
+                            isVeryFresh -> minOf(nowMs, maxOf(effectiveEventMs, latestOtherTs + 1L, nowMs - 2_500L))
+                            effectiveEventMs > 0L -> minOf(nowMs, effectiveEventMs)
+                            else -> nowMs
+                        }
                         val saved = clipboardDao?.addClipUri(
                             tsMs,
                             false,
@@ -354,9 +393,10 @@ class ClipboardHistoryManager(
                             ingestedMediaStoreIds.add(mediaId)
                             addedAny = true
                             if (nowMs - tsMs <= RECENT_TIME_MILLIS) {
+                                lastFreshScreenshotId = saved.id
                                 addedFreshForBar = true
                             }
-                        } else if (nowMs - (dateAddedSec * 1000L) <= 15_000L) {
+                        } else if (nowMs - effectiveEventMs <= 15_000L) {
                             sawPendingScreenshot = true
                         }
                     }
@@ -431,9 +471,14 @@ class ClipboardHistoryManager(
 
         val pureText = extractPureText(clipItem, description)
         if (!pureText.isNullOrBlank()) {
-            lastSyncedTextHash = pureText.trim().hashCode()
+            val trimmed = pureText.trim()
+            lastObservedPrimaryText = trimmed
+            lastObservedPrimaryClipTs = rawTs
+            lastSyncedTextHash = trimmed.hashCode()
+            lastFreshScreenshotId = -1L
             clipboardDao?.addClip(timeStamp, false, pureText)
         } else if (clipItem.uri != null && description != null && maySaveFromUri(clipItem.uri, latinIME)) {
+            lastFreshScreenshotId = -1L
             clipboardDao?.addClipUri(timeStamp, false, clipItem.uri, description, latinIME)
         }
     }
@@ -449,18 +494,29 @@ class ClipboardHistoryManager(
 
     fun pasteWithoutChangingClips(content: InputContentInfoCompat) {
         Log.d(TAG, "trying fallback pasting with system clipboard")
+        val targetPkg = latinIME.currentInputEditorInfo?.packageName
+        if (!targetPkg.isNullOrBlank()) {
+            runCatching {
+                latinIME.grantUriPermission(
+                    targetPkg,
+                    content.contentUri,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+        }
         val primaryClip = try { clipboardManager.primaryClip } catch (_: Throwable) { null }
         val tempClip = ClipData(content.description, ClipData.Item(content.contentUri))
         tempPrimaryClip = true
-        clipboardManager.setPrimaryClip(tempClip)
+        runCatching { clipboardManager.setPrimaryClip(tempClip) }
         latinIME.onEvent(Event.createSoftwareKeypressEvent(KeyCode.CLIPBOARD_PASTE, 0,
             Constants.NOT_A_COORDINATE, Constants.NOT_A_COORDINATE, false))
         tempPrimaryClip = false
         if (primaryClip == null)
             return
         GlobalScope.launch {
-            delay(500)
+            delay(650)
             try {
+                tempPrimaryClip = true
                 clipboardManager.setPrimaryClip(primaryClip)
             } catch (e: Exception) {
                 Log.i(TAG, "could not go back to old primary clip", e)
@@ -475,6 +531,8 @@ class ClipboardHistoryManager(
                         ClipDescription("", arrayOf("text/*")),
                         ClipData.Item(clip.text)
                     ))
+            } finally {
+                tempPrimaryClip = false
             }
         }
     }
@@ -535,6 +593,105 @@ class ClipboardHistoryManager(
         return InputTypeUtils.isPasswordInputType(inputType)
     }
 
+    /**
+     * Builds an inline `/`-snippet expansion pill bar when the user types `/` or `/prefix`
+     * at the start of a field or after whitespace and has matching pinned clipboard snippets.
+     */
+    fun getSlashSnippetSuggestionView(textBeforeCursor: CharSequence?, parent: ViewGroup?): View? {
+        if (parent == null || !this::clipboardManager.isInitialized) return null
+        val query = ClipboardSlashSnippets.extractActiveSlashQuery(textBeforeCursor)
+        if (query == null) {
+            dismissedSlashToken = null
+            return null
+        }
+        val tokenKey = "/$query"
+        if (dismissedSlashToken == tokenKey) return null
+
+        val allEntries = clipboardDao?.getAll().orEmpty()
+        val matches = ClipboardSlashSnippets.findMatchingSnippets(latinIME, allEntries, query)
+        if (matches.isEmpty()) return null
+
+        val colors = latinIME.mSettings.current.mColors
+        val stripBg = colors.get(ColorType.STRIP_BACKGROUND)
+        val keyBg = colors.get(ColorType.KEY_BACKGROUND)
+        val textCol = colors.get(ColorType.KEY_TEXT)
+        val accent = colors.get(ColorType.CLIPBOARD_PIN)
+        val dark = isDarkColor(stripBg)
+        val density = latinIME.resources.displayMetrics.density
+
+        val scroll = HorizontalScrollView(latinIME).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        val row = LinearLayout(latinIME).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            val padH = 6.dpToPx(latinIME.resources)
+            setPadding(padH, 0, padH, 0)
+        }
+
+        for (match in matches) {
+            val pill = TextView(latinIME).apply {
+                text = match.chipPreview
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+                gravity = android.view.Gravity.CENTER
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+                KeyboardTypeface.applyToTextView(this)
+                setTextColor(textCol)
+                val ph = 11.dpToPx(latinIME.resources)
+                setPadding(ph, 0, ph, 0)
+                val isz = 13.dpToPx(latinIME.resources)
+                val vec = TypeFlowVectorIconDrawable(TypeFlowVectorIconDrawable.Kind.SLASH_TAG, accent, isz).apply {
+                    setBounds(0, 0, isz, isz)
+                }
+                compoundDrawablePadding = 5.dpToPx(latinIME.resources)
+                setCompoundDrawablesRelative(vec, null, null, null)
+                background = buildOneUi9FrostedGlassDrawable(
+                    baseColor = keyBg,
+                    accentColor = accent,
+                    dark = dark,
+                    cornerRadiusPx = 16f * density,
+                    density = density,
+                    subtleBorder = true
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    30.dpToPx(latinIME.resources)
+                ).apply {
+                    marginEnd = 6.dpToPx(latinIME.resources)
+                }
+                setOnClickListener {
+                    dismissedSlashToken = null
+                    AudioAndHapticFeedbackManager.getInstance()
+                        .performHapticAndAudioFeedback(KeyCode.NOT_SPECIFIED, it, HapticEvent.KEY_PRESS)
+                    latinIME.mInputLogic.commitSlashSnippet(query, match.entry.text.orEmpty())
+                    latinIME.setNeutralSuggestionStrip()
+                }
+            }
+            row.addView(pill)
+        }
+
+        val closeBtn = ImageView(latinIME).apply {
+            setImageDrawable(KeyboardIconsSet.instance.getIconDrawable(ToolbarKey.CLOSE_HISTORY.name.lowercase()))
+            colors.setColor(this, ColorType.REMOVE_SUGGESTION_ICON)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            scaleX = 0.76f
+            scaleY = 0.76f
+            layoutParams = LinearLayout.LayoutParams(26.dpToPx(latinIME.resources), 26.dpToPx(latinIME.resources))
+            setOnClickListener {
+                dismissedSlashToken = tokenKey
+                scroll.isGone = true
+                latinIME.setNeutralSuggestionStrip()
+                latinIME.mHandler.postResumeSuggestions(false)
+            }
+        }
+        row.addView(closeBtn)
+        scroll.addView(row)
+        return scroll
+    }
+
     fun getClipboardSuggestionView(editorInfo: EditorInfo?, parent: ViewGroup?): View? {
         clipboardSuggestionView = null
 
@@ -566,10 +723,14 @@ class ClipboardHistoryManager(
                 )
             } else null
         } else {
-            val latestDaoImage = clipboardDao?.getAll()?.filter { it.isImage }?.maxByOrNull { it.timeStamp }
-            val latestDaoAny = clipboardDao?.getAll()?.maxByOrNull { it.timeStamp }
+            val allDao = clipboardDao?.getAll().orEmpty()
+            val explicitFresh = if (lastFreshScreenshotId >= 0L) {
+                allDao.firstOrNull { it.id == lastFreshScreenshotId && it.isImage && now - it.timeStamp <= RECENT_TIME_MILLIS }
+            } else null
+            val latestDaoImage = explicitFresh ?: allDao.filter { it.isImage }.maxByOrNull { it.timeStamp }
+            val latestDaoAny = allDao.maxByOrNull { it.timeStamp }
             if (latestDaoImage != null &&
-                latestDaoImage.id == latestDaoAny?.id &&
+                (explicitFresh != null || latestDaoImage.id == latestDaoAny?.id) &&
                 now - latestDaoImage.timeStamp <= RECENT_TIME_MILLIS
             ) {
                 recentImageEntry = latestDaoImage

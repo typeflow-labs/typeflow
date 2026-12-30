@@ -5,6 +5,7 @@ import android.content.ClipDescription
 import android.content.ContentValues
 import android.content.Context
 import android.content.SharedPreferences
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
 import android.webkit.MimeTypeMap
@@ -226,6 +227,56 @@ class ClipboardDao private constructor(private val db: Database) {
 
     fun getAll(): List<ClipboardHistoryEntry> = cache
 
+    fun latestNonPinnedTimestamp(): Long = synchronized(this) {
+        cache.filter { !it.isPinned }.maxOfOrNull { it.timeStamp } ?: 0L
+    }
+
+    fun replaceImageBitmapById(id: Long, bitmap: Bitmap): Boolean = synchronized(this) {
+        val idx = cache.indexOfFirst { it.id == id }
+        if (idx < 0) return@synchronized false
+        val old = cache[idx]
+        val oldFn = old.filename ?: return@synchronized false
+        if (!clipFilesDir.exists()) clipFilesDir.mkdirs()
+        val tempFile = File(clipFilesDir, "edit_swap_${System.nanoTime()}.png")
+        val wrote = runCatching {
+            tempFile.outputStream().buffered().use { os ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, os)
+            }
+            tempFile.isFile && tempFile.length() > 0L
+        }.getOrDefault(false)
+        if (!wrote) {
+            tempFile.delete()
+            return@synchronized false
+        }
+        val sha256 = ChecksumCalculator.checksum(tempFile)
+        val newName = "$sha256.png"
+        val destFile = File(clipFilesDir, newName)
+        if (!tempFile.renameTo(destFile)) {
+            runCatching {
+                tempFile.copyTo(destFile, overwrite = true)
+                tempFile.delete()
+            }.onFailure {
+                tempFile.delete()
+                return@synchronized false
+            }
+        }
+        if (oldFn != newName && cache.none { it.id != id && it.filename == oldFn }) {
+            File(clipFilesDir, oldFn).delete()
+        }
+        ClipboardHistoryEntry.invalidateCacheForFile(oldFn)
+        ClipboardHistoryEntry.invalidateCacheForFile(newName)
+        val newMimes = listOf("image/png")
+        val updated = ClipboardHistoryEntry(old.id, old.timeStamp, old.isPinned, old.text, newName, newMimes)
+        cache[idx] = updated
+        val cv = ContentValues(2).apply {
+            put(COLUMN_FILE, newName)
+            put(COLUMN_MIME_TYPE, "image/png")
+        }
+        db.writableDatabase.update(TABLE, cv, "$COLUMN_ID = ${old.id}", null)
+        listener?.onClipsChanged()
+        true
+    }
+
     fun count() = cache.size
 
     fun sort() = cache.sort()
@@ -346,7 +397,14 @@ class ClipboardDao private constructor(private val db: Database) {
         val entries = cache.filter { it.filename != null }
         val enames = entries.mapTo(HashSet()) { it.filename }
 
-        val filesToRemove = files.filter { it.name !in enames }
+        val nowCleanup = System.currentTimeMillis()
+        val filesToRemove = files.filter { f ->
+            if (f.name.startsWith("edited_tmp_")) {
+                f.lastModified() < nowCleanup - 15 * 60 * 1000L
+            } else {
+                f.name !in enames
+            }
+        }
         val entriesToRemove = entries.filter { it.filename!! !in fnames }
         if (filesToRemove.isEmpty() && entriesToRemove.isEmpty()) {
             deleteIfSizeExceeded(prefs)

@@ -36,6 +36,15 @@
             android:paddingHorizontal="4dp">
 
             <ImageButton
+                android:id="@+id/clipboard_image_expand_btn"
+                android:layout_width="23dp"
+                android:layout_height="23dp"
+                android:padding="4dp"
+                android:scaleType="centerInside"
+                android:background="@android:color/transparent"
+                android:contentDescription="@string/spoken_clipboard_suggestion" />
+
+            <ImageButton
                 android:id="@+id/clipboard_image_pin_btn"
                 android:layout_width="24dp"
                 android:layout_height="24dp"
@@ -125,6 +134,17 @@
                 android:src="@drawable/ic_close"
                 android:background="@android:color/transparent"
                 android:contentDescription="@string/spoken_clipboard_suggestion" />
+
+            <TextView
+                android:id="@+id/clipboard_entry_stack_badge"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:layout_marginStart="2dp"
+                android:gravity="center"
+                android:singleLine="true"
+                android:textSize="10.5sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
         </LinearLayout>
 
         <TextView

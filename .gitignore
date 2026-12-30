@@ -6,6 +6,7 @@ local.properties
 keystore.properties
 *.jks
 *.keystore
+.env
 .DS_Store
 Gemfile
 build
@@ -19,11 +20,13 @@ tools/*.txt
 *.diff
 *.sh
 
-# TypeFlow binaries & local capsules
+# TypeFlow binaries, weights & local capsules
 *.apk
 *.aab
 *.nup*
 *.onnx
+*.bin
+*.so
 neuralime/.cxx
 neuralime/build
 neuralime/src/main/assets/neural_ime/

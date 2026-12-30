@@ -1,4 +1,5 @@
 import com.android.build.api.variant.ApplicationVariant
+import com.android.build.api.variant.HostTestBuilder
 import java.util.Properties
 
 plugins {
@@ -23,8 +24,8 @@ android {
         applicationId = "com.typeflow.keyboard"
         minSdk = 24
         targetSdk = 37
-        versionCode = 4420
-        versionName = "1.8.2"
+        versionCode = 4500
+        versionName = "1.9.0"
         ndk {
             abiFilters.clear()
             abiFilters.addAll(listOf("arm64-v8a"))
@@ -93,6 +94,10 @@ android {
             "main_nl.dict", "main_pl.dict", "main_pt-BR.dict", "main_pt-PT.dict",
             "main_ro.dict", "main_sv.dict", "main_tr.dict"
         )
+
+        androidComponents.beforeVariants(androidComponents.selector().withBuildType("debugNoMinify")) { variantBuilder ->
+            variantBuilder.hostTests[HostTestBuilder.UNIT_TEST_TYPE]?.enable = true
+        }
 
         androidComponents.onVariants { variant: ApplicationVariant ->
             if (variant.buildType == "release" || variant.buildType == "nouserlib" || variant.buildType == "debug") {

@@ -21,6 +21,7 @@ import android.view.View
 import android.view.ViewOutlineProvider
 import android.view.inputmethod.EditorInfo
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -82,15 +83,23 @@ class ClipboardHistoryView @JvmOverloads constructor(
     private lateinit var undoBar: LinearLayout
     private lateinit var undoLabel: TextView
     private lateinit var undoAction: TextView
+    private lateinit var stackBar: LinearLayout
+    private lateinit var stackLabel: TextView
+    private lateinit var stackSpaceBtn: TextView
+    private lateinit var stackPasteBtn: TextView
     private lateinit var previewOverlay: LinearLayout
-    private lateinit var previewImage: ImageView
+    private lateinit var previewImage: ClipboardAnnotateImageView
+    private lateinit var previewRedactHint: TextView
     private lateinit var previewTextScroll: ScrollView
     private lateinit var previewText: TextView
+    private lateinit var previewAtomsScroll: HorizontalScrollView
+    private lateinit var previewAtomsBar: LinearLayout
     private lateinit var previewActions: LinearLayout
 
     private val toolbarKeys = mutableListOf<ImageButton>()
     private lateinit var clipboardAdapter: ClipboardAdapter
     private var headerCountView: TextView? = null
+    private var headerStackPill: TextView? = null
     private var headerClearPill: TextView? = null
     private var navBottomInsetPx: Int = 0
     private var activePreviewClipId: Long = -1L
@@ -238,8 +247,14 @@ class ClipboardHistoryView @JvmOverloads constructor(
         if (entry.filename != null) {
             previewTextScroll.visibility = View.GONE
             previewImage.visibility = View.VISIBLE
-            val bmp = entry.loadThumbnailBitmap(960)
-            previewImage.setImageBitmap(bmp)
+            val bmp = entry.loadThumbnailBitmap(1080)
+            previewImage.onEditStateChanged = {
+                previewRedactHint.visibility = if (previewImage.redactModeEnabled) View.VISIBLE else View.GONE
+                val current = clipboardHistoryManager.getHistoryEntryContent(entry.id) ?: entry
+                rebuildPreviewSecondaryStrip(current)
+                rebuildPreviewActions(current)
+            }
+            previewImage.bindBitmap(bmp)
             val rPx = 12f * density
             previewImage.outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(v: View, outline: Outline) {
@@ -249,7 +264,8 @@ class ClipboardHistoryView @JvmOverloads constructor(
             previewImage.clipToOutline = true
         } else {
             previewImage.visibility = View.GONE
-            previewImage.setImageDrawable(null)
+            previewRedactHint.visibility = View.GONE
+            previewImage.bindBitmap(null)
             previewTextScroll.visibility = View.VISIBLE
             previewTextScroll.background = buildOneUi9FrostedGlassDrawable(
                 baseColor = keyBg,
@@ -263,8 +279,177 @@ class ClipboardHistoryView @JvmOverloads constructor(
             previewText.setTextColor(textCol)
         }
 
+        rebuildPreviewSecondaryStrip(entry)
         rebuildPreviewActions(entry)
         previewOverlay.visibility = View.VISIBLE
+    }
+
+    private fun rebuildPreviewSecondaryStrip(entry: ClipboardHistoryEntry) {
+        if (!this::previewAtomsBar.isInitialized || !this::previewAtomsScroll.isInitialized) return
+        previewAtomsBar.removeAllViews()
+        val colors = Settings.getValues().mColors
+        val mainBg = colors.get(ColorType.MAIN_BACKGROUND)
+        val keyBg = colors.get(ColorType.KEY_BACKGROUND)
+        val textCol = colors.get(ColorType.KEY_TEXT)
+        val accent = colors.get(ColorType.CLIPBOARD_PIN)
+        val dark = isDarkColor(mainBg)
+        val density = resources.displayMetrics.density
+
+        fun makeToolChip(
+            label: String,
+            active: Boolean = false,
+            iconKind: TypeFlowVectorIconDrawable.Kind? = null,
+            onTap: () -> Unit
+        ): TextView {
+            return TextView(context).apply {
+                text = label
+                gravity = Gravity.CENTER
+                isSingleLine = true
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+                setTypeface(if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT)
+                val fg = if (active) Color.WHITE else textCol
+                setTextColor(fg)
+                val ph = 10.dpToPx(resources)
+                setPadding(ph, 0, ph, 0)
+                if (iconKind != null) {
+                    val isz = 13.dpToPx(resources)
+                    val vec = TypeFlowVectorIconDrawable(iconKind, fg, isz).apply { setBounds(0, 0, isz, isz) }
+                    compoundDrawablePadding = 5.dpToPx(resources)
+                    setCompoundDrawablesRelative(vec, null, null, null)
+                }
+                background = if (active) {
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = 13f * density
+                        setColor(accent)
+                    }
+                } else {
+                    buildOneUi9FrostedGlassDrawable(
+                        baseColor = keyBg,
+                        accentColor = accent,
+                        dark = dark,
+                        cornerRadiusPx = 13f * density,
+                        density = density,
+                        subtleBorder = true
+                    )
+                }
+                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT).apply {
+                    marginEnd = 6.dpToPx(resources)
+                }
+                setOnClickListener {
+                    AudioAndHapticFeedbackManager.getInstance()
+                        .performHapticAndAudioFeedback(KeyCode.NOT_SPECIFIED, this@ClipboardHistoryView, HapticEvent.KEY_PRESS)
+                    onTap()
+                }
+            }
+        }
+
+        if (entry.filename != null) {
+            if (previewImage.canSmartTrim()) {
+                val trimLabel = if (previewImage.isSmartTrimmed) "Оригинал" else "Без полос"
+                previewAtomsBar.addView(
+                    makeToolChip(trimLabel, active = previewImage.isSmartTrimmed, iconKind = TypeFlowVectorIconDrawable.Kind.CROP_TRIM) {
+                        previewImage.toggleSmartTrim()
+                    }
+                )
+            }
+            val redactActive = previewImage.redactModeEnabled
+            previewAtomsBar.addView(
+                makeToolChip(if (redactActive) "Скрытие: вкл" else "Скрыть данные", active = redactActive, iconKind = TypeFlowVectorIconDrawable.Kind.MOSAIC_REDACT) {
+                    previewImage.redactModeEnabled = !previewImage.redactModeEnabled
+                    previewRedactHint.visibility = if (previewImage.redactModeEnabled) View.VISIBLE else View.GONE
+                    rebuildPreviewSecondaryStrip(entry)
+                }
+            )
+            if (previewImage.canUndoRedact()) {
+                previewAtomsBar.addView(makeToolChip("↶ Шаг") {
+                    previewImage.undoLastEdit()
+                })
+            }
+            if (previewImage.hasAnyEdits()) {
+                previewAtomsBar.addView(makeToolChip("Сохранить в буфер") {
+                    val edited = previewImage.getEditedBitmapOrNull() ?: return@makeToolChip
+                    if (ClipboardDao.getInstance(context)?.replaceImageBitmapById(entry.id, edited) == true) {
+                        clipboardAdapter.reloadAndNotify()
+                        val refreshed = clipboardHistoryManager.getHistoryEntryContent(entry.id)
+                        if (refreshed != null) {
+                            previewImage.bindBitmap(edited)
+                            rebuildPreviewSecondaryStrip(refreshed)
+                            rebuildPreviewActions(refreshed)
+                        }
+                    }
+                })
+            }
+            previewAtomsScroll.visibility = if (previewAtomsBar.childCount > 0) View.VISIBLE else View.GONE
+            return
+        }
+
+        // Text / Link / Requisites tools & extracted atoms
+        val rawText = entry.text.orEmpty()
+        val rawTrimmed = rawText.trim()
+
+        if (entry.isPinned && rawTrimmed.isNotEmpty()) {
+            val curTrig = ClipboardSlashSnippets.getTriggerForPinnedEntry(context, entry)
+            val trigLabel = if (curTrig != null) "/$curTrig" else "Ярлык: выкл"
+            previewAtomsBar.addView(
+                makeToolChip(trigLabel, active = curTrig != null, iconKind = TypeFlowVectorIconDrawable.Kind.SLASH_TAG) {
+                    ClipboardSlashSnippets.cycleTriggerForPinnedEntry(context, entry)
+                    clipboardAdapter.reloadAndNotify()
+                    val refreshed = clipboardHistoryManager.getHistoryEntryContent(entry.id) ?: entry
+                    rebuildPreviewSecondaryStrip(refreshed)
+                }
+            )
+        }
+
+        if (ClipboardTextAtomizer.hasBrokenPdfLineBreaks(rawText)) {
+            previewAtomsBar.addView(makeToolChip("Склеить строки") {
+                val reflowed = ClipboardTextAtomizer.reflowBrokenPdfLines(rawText)
+                if (reflowed.isNotBlank() && reflowed != rawTrimmed) {
+                    if (ClipboardDao.getInstance(context)?.replaceTextById(entry.id, reflowed) == true) {
+                        previewText.text = reflowed
+                        clipboardAdapter.reloadAndNotify()
+                        val refreshed = clipboardHistoryManager.getHistoryEntryContent(entry.id)
+                        if (refreshed != null) {
+                            rebuildPreviewSecondaryStrip(refreshed)
+                            rebuildPreviewActions(refreshed)
+                        }
+                    }
+                }
+            })
+        }
+
+        val cleanedLink = if (rawTrimmed.startsWith("http://", true) || rawTrimmed.startsWith("https://", true)) {
+            ClipboardHistoryManager.cleanTrackingUrl(rawTrimmed)
+        } else rawTrimmed
+        if (cleanedLink.isNotEmpty() && cleanedLink != rawTrimmed) {
+            previewAtomsBar.addView(makeToolChip("Очистить ссылку", iconKind = TypeFlowVectorIconDrawable.Kind.LINK_CHAIN) {
+                if (ClipboardDao.getInstance(context)?.replaceTextById(entry.id, cleanedLink) == true) {
+                    previewText.text = cleanedLink
+                    clipboardAdapter.reloadAndNotify()
+                    val refreshed = clipboardHistoryManager.getHistoryEntryContent(entry.id)
+                    if (refreshed != null) {
+                        rebuildPreviewSecondaryStrip(refreshed)
+                        rebuildPreviewActions(refreshed)
+                    }
+                }
+            })
+        }
+
+        val atoms = ClipboardTextAtomizer.extractAtoms(rawText)
+        for (atom in atoms) {
+            val iconKind = when (atom.kind) {
+                ClipboardTextAtomizer.AtomKind.BANK_CARD -> TypeFlowVectorIconDrawable.Kind.BANK_CARD
+                ClipboardTextAtomizer.AtomKind.CLEAN_URL -> TypeFlowVectorIconDrawable.Kind.LINK_CHAIN
+                ClipboardTextAtomizer.AtomKind.OTP_CODE -> TypeFlowVectorIconDrawable.Kind.KEY_CODE
+                else -> null
+            }
+            previewAtomsBar.addView(makeToolChip(atom.chipLabel, iconKind = iconKind) {
+                closePreviewOverlay()
+                commitPlainTextAndOptionallyReturn(atom.textToCommit)
+            })
+        }
+
+        previewAtomsScroll.visibility = if (previewAtomsBar.childCount > 0) View.VISIBLE else View.GONE
     }
 
     private fun rebuildPreviewActions(entry: ClipboardHistoryEntry) {
@@ -308,25 +493,16 @@ class ClipboardHistoryView @JvmOverloads constructor(
         previewActions.addView(makeActionPill("← Назад", primary = false, weight = 0.85f) {
             closePreviewOverlay()
         })
-        val rawTrimmed = entry.text?.trim().orEmpty()
-        val cleanedLink = if (entry.filename == null && (rawTrimmed.startsWith("http://", true) || rawTrimmed.startsWith("https://", true))) {
-            ClipboardHistoryManager.cleanTrackingUrl(rawTrimmed)
-        } else rawTrimmed
-        if (cleanedLink.isNotEmpty() && cleanedLink != rawTrimmed) {
-            previewActions.addView(makeActionPill("Чистая ссылка", primary = false, weight = 1.15f) {
-                if (ClipboardDao.getInstance(context)?.replaceTextById(entry.id, cleanedLink) == true) {
-                    previewText.text = cleanedLink
-                    clipboardAdapter.reloadAndNotify()
-                    val refreshed = clipboardHistoryManager.getHistoryEntryContent(entry.id)
-                    if (refreshed != null) rebuildPreviewActions(refreshed)
-                }
-            })
-        }
         previewActions.addView(makeActionPill(if (entry.isPinned) "Открепить" else "Закрепить", primary = false, weight = 1.0f) {
             clipboardHistoryManager.toggleClipPinned(entry.id)
             clipboardAdapter.reloadAndNotify()
             val refreshed = clipboardHistoryManager.getHistoryEntryContent(entry.id)
-            if (refreshed != null) rebuildPreviewActions(refreshed) else closePreviewOverlay()
+            if (refreshed != null) {
+                rebuildPreviewSecondaryStrip(refreshed)
+                rebuildPreviewActions(refreshed)
+            } else {
+                closePreviewOverlay()
+            }
         })
         if (!entry.isPinned) {
             previewActions.addView(makeActionPill("Удалить", primary = false, weight = 0.9f) {
@@ -335,8 +511,20 @@ class ClipboardHistoryView @JvmOverloads constructor(
             })
         }
         val pasteBtn = makeActionPill("Вставить", primary = true, weight = 1.1f) {
+            val editedBmp = if (entry.filename != null) previewImage.getEditedBitmapOrNull() else null
             val id = entry.id
             closePreviewOverlay()
+            if (editedBmp != null) {
+                val editedInfo = ClipboardHistoryEntry.buildEditedBitmapContentInfo(context, editedBmp)
+                if (editedInfo != null) {
+                    keyboardActionListener.onContent(editedInfo)
+                    keyboardActionListener.onReleaseKey(KeyCode.NOT_SPECIFIED, false)
+                    if (Settings.getValues().mAlphaAfterClipHistoryEntry) {
+                        keyboardActionListener.onCodeInput(KeyCode.ALPHA, Constants.NOT_A_COORDINATE, Constants.NOT_A_COORDINATE, false)
+                    }
+                    return@makeActionPill
+                }
+            }
             onKeyUp(id)
         }
         (pasteBtn.layoutParams as LayoutParams).marginEnd = 0
@@ -347,8 +535,92 @@ class ClipboardHistoryView @JvmOverloads constructor(
         activePreviewClipId = -1L
         if (this::previewOverlay.isInitialized) {
             previewOverlay.visibility = View.GONE
-            previewImage.setImageDrawable(null)
+            previewRedactHint.visibility = View.GONE
+            previewAtomsScroll.visibility = View.GONE
+            previewImage.bindBitmap(null)
         }
+    }
+
+    private fun commitPlainTextAndOptionallyReturn(text: String) {
+        if (text.isEmpty()) return
+        keyboardActionListener.onTextInput(text)
+        keyboardActionListener.onReleaseKey(KeyCode.NOT_SPECIFIED, false)
+        if (Settings.getValues().mAlphaAfterClipHistoryEntry) {
+            keyboardActionListener.onCodeInput(KeyCode.ALPHA, Constants.NOT_A_COORDINATE, Constants.NOT_A_COORDINATE, false)
+        }
+    }
+
+    private fun refreshStackBarUi() {
+        if (!this::stackBar.isInitialized || !this::clipboardAdapter.isInitialized) return
+        val colors = Settings.getValues().mColors
+        val mainBg = colors.get(ColorType.MAIN_BACKGROUND)
+        val keyBg = colors.get(ColorType.KEY_BACKGROUND)
+        val textCol = colors.get(ColorType.KEY_TEXT)
+        val hintCol = colors.get(ColorType.KEY_HINT_TEXT)
+        val accent = colors.get(ColorType.CLIPBOARD_PIN)
+        val dark = isDarkColor(mainBg)
+        val density = resources.displayMetrics.density
+
+        val active = clipboardAdapter.stackSelectMode
+        headerStackPill?.let { pill ->
+            pill.text = if (active) "Готово" else "Выбрать"
+            pill.setTextColor(if (active) Color.WHITE else if (dark) textCol else hintCol)
+            pill.background = if (active) {
+                GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 14f * density
+                    setColor(accent)
+                }
+            } else {
+                buildOneUi9FrostedGlassDrawable(
+                    baseColor = keyBg,
+                    accentColor = accent,
+                    dark = dark,
+                    cornerRadiusPx = 14f * density,
+                    density = density,
+                    subtleBorder = true
+                )
+            }
+        }
+
+        val cnt = clipboardAdapter.selectedStackCount()
+        if (!active) {
+            stackBar.visibility = View.GONE
+            return
+        }
+        stackBar.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 14f * density
+            setColor(
+                if (dark) Color.argb(248, minOf(255, Color.red(keyBg) + 16), minOf(255, Color.green(keyBg) + 16), minOf(255, Color.blue(keyBg) + 20))
+                else Color.argb(252, 28, 30, 38)
+            )
+            setStroke(maxOf(1, Math.round(0.8f * density)), Color.argb(34, 255, 255, 255))
+        }
+        stackLabel.setTextColor(if (dark) textCol else Color.WHITE)
+        if (cnt == 0) {
+            stackLabel.text = "Отметьте карточки 1 → 2 → 3"
+            stackSpaceBtn.visibility = View.GONE
+            stackPasteBtn.visibility = View.GONE
+        } else {
+            stackLabel.text = "Выбрано: $cnt"
+            stackSpaceBtn.visibility = View.VISIBLE
+            stackSpaceBtn.setTextColor(if (dark) textCol else Color.WHITE)
+            stackSpaceBtn.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 11f * density
+                setColor(Color.argb(36, 255, 255, 255))
+            }
+            stackPasteBtn.visibility = View.VISIBLE
+            stackPasteBtn.text = "Вставить ($cnt)"
+            stackPasteBtn.setTextColor(Color.WHITE)
+            stackPasteBtn.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 11f * density
+                setColor(accent)
+            }
+        }
+        stackBar.visibility = View.VISIBLE
     }
 
     private fun rebuildFilterBar() {
@@ -456,7 +728,8 @@ class ClipboardHistoryView @JvmOverloads constructor(
             clipboardLayoutParams = clipboardLayoutParams,
             keyEventListener = this,
             onRequestPreview = { entry -> openPreviewOverlay(entry) },
-            onCollectionMutated = { refreshHeaderCount() }
+            onCollectionMutated = { refreshHeaderCount() },
+            onStackSelectionChanged = { refreshStackBarUi() }
         ).apply {
             itemBackgroundId = keyBackgroundId
             pinnedIconResId = pinIconId
@@ -467,11 +740,37 @@ class ClipboardHistoryView @JvmOverloads constructor(
         undoBar = findViewById(R.id.clipboard_undo_bar)
         undoLabel = findViewById(R.id.clipboard_undo_label)
         undoAction = findViewById(R.id.clipboard_undo_action)
+        stackBar = findViewById(R.id.clipboard_stack_bar)
+        stackLabel = findViewById(R.id.clipboard_stack_label)
+        stackSpaceBtn = findViewById(R.id.clipboard_stack_space_btn)
+        stackPasteBtn = findViewById(R.id.clipboard_stack_paste_btn)
         previewOverlay = findViewById(R.id.clipboard_preview_overlay)
         previewImage = findViewById(R.id.clipboard_preview_image)
+        previewRedactHint = findViewById(R.id.clipboard_preview_redact_hint)
         previewTextScroll = findViewById(R.id.clipboard_preview_text_scroll)
         previewText = findViewById(R.id.clipboard_preview_text)
+        previewAtomsScroll = findViewById(R.id.clipboard_preview_atoms_scroll)
+        previewAtomsBar = findViewById(R.id.clipboard_preview_atoms_bar)
         previewActions = findViewById(R.id.clipboard_preview_actions)
+
+        fun commitSelectedStack(delimiter: String) {
+            val picked = clipboardAdapter.getSelectedStackEntries()
+            if (picked.isEmpty()) return
+            val joined = picked.joinToString(delimiter) { it.text.orEmpty().trim() }
+            clipboardAdapter.setStackSelectionMode(false)
+            refreshStackBarUi()
+            commitPlainTextAndOptionallyReturn(joined)
+        }
+        stackSpaceBtn.setOnClickListener {
+            AudioAndHapticFeedbackManager.getInstance()
+                .performHapticAndAudioFeedback(KeyCode.NOT_SPECIFIED, this@ClipboardHistoryView, HapticEvent.KEY_PRESS)
+            commitSelectedStack(" ")
+        }
+        stackPasteBtn.setOnClickListener {
+            AudioAndHapticFeedbackManager.getInstance()
+                .performHapticAndAudioFeedback(KeyCode.NOT_SPECIFIED, this@ClipboardHistoryView, HapticEvent.KEY_PRESS)
+            commitSelectedStack("\n")
+        }
 
         undoAction.setOnClickListener {
             AudioAndHapticFeedbackManager.getInstance()
@@ -576,7 +875,41 @@ class ClipboardHistoryView @JvmOverloads constructor(
                 toolbarKeys.add(key)
             }
 
-        // 5. "Очистить" capsule pill with 5-second non-destructive Undo
+        // 5a. "Выбрать" multi-paste stack (`1 -> 2 -> 3`) capsule pill
+        val stackPill = TextView(context).apply {
+            text = "Выбрать"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(if (dark) textCol else hintCol)
+            val ph = 11.dpToPx(resources)
+            setPadding(ph, 0, ph, 0)
+            background = buildOneUi9FrostedGlassDrawable(
+                baseColor = keyBg,
+                accentColor = accent,
+                dark = dark,
+                cornerRadiusPx = 14f * density,
+                density = density,
+                subtleBorder = true
+            )
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, 28.dpToPx(resources)).apply {
+                marginStart = 4.dpToPx(resources)
+            }
+            setOnClickListener {
+                AudioAndHapticFeedbackManager.getInstance()
+                    .performHapticAndAudioFeedback(KeyCode.NOT_SPECIFIED, this@ClipboardHistoryView, HapticEvent.KEY_PRESS)
+                if (this@ClipboardHistoryView::clipboardAdapter.isInitialized) {
+                    closePreviewOverlay()
+                    hideUndoBar(commitDeletion = true)
+                    clipboardAdapter.setStackSelectionMode(!clipboardAdapter.stackSelectMode)
+                    refreshStackBarUi()
+                }
+            }
+        }
+        headerStackPill = stackPill
+        clipboardStrip.addView(stackPill)
+
+        // 5b. "Очистить" capsule pill with 5-second non-destructive Undo
         val clearPill = TextView(context).apply {
             text = "Очистить"
             gravity = Gravity.CENTER
@@ -710,6 +1043,8 @@ class ClipboardHistoryView @JvmOverloads constructor(
             val sidePad = 6.dpToPx(resources)
             setPadding(sidePad, 2.dpToPx(resources), sidePad, 6.dpToPx(resources))
         }
+        clipboardAdapter.setStackSelectionMode(false)
+        refreshStackBarUi()
         clipboardAdapter.reloadAndNotify()
         refreshHeaderCount()
         historyManager.syncRecentMediaStoreScreenshotsAsync {
@@ -722,6 +1057,8 @@ class ClipboardHistoryView @JvmOverloads constructor(
     fun stopClipboardHistory() {
         if (!this::clipboardAdapter.isInitialized) return
         closePreviewOverlay()
+        clipboardAdapter.setStackSelectionMode(false)
+        refreshStackBarUi()
         hideUndoBar(commitDeletion = true)
         clipboardRecyclerView.adapter = null
         clipboardHistoryManager.setHistoryChangeListener(null)
@@ -774,16 +1111,22 @@ class ClipboardHistoryView @JvmOverloads constructor(
     }
 
     override fun onClipsRemoved(position: Int, count: Int) {
+        clipboardAdapter.setStackSelectionMode(false)
+        refreshStackBarUi()
         clipboardAdapter.reloadAndNotify()
         refreshHeaderCount()
     }
 
     override fun onClipMoved(oldPosition: Int, newPosition: Int) {
+        clipboardAdapter.setStackSelectionMode(false)
+        refreshStackBarUi()
         clipboardAdapter.reloadAndNotify()
         refreshHeaderCount()
     }
 
     override fun onClipsChanged() {
+        clipboardAdapter.setStackSelectionMode(false)
+        refreshStackBarUi()
         clipboardAdapter.reloadAndNotify()
         refreshHeaderCount()
     }

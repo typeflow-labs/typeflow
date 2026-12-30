@@ -93,14 +93,62 @@
                 tools:ignore="HardcodedText" />
         </LinearLayout>
 
-        <!-- In-panel Long-Press Full-Size Preview Overlay (uncropped screenshot / full text) -->
+        <!-- Floating Multi-Paste Stack Bar (`1 -> 2 -> 3`) -->
+        <LinearLayout
+            android:id="@+id/clipboard_stack_bar"
+            android:layout_width="match_parent"
+            android:layout_height="38dp"
+            android:layout_gravity="bottom"
+            android:layout_marginHorizontal="10dp"
+            android:layout_marginBottom="8dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="12dp"
+            android:elevation="7dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/clipboard_stack_label"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:singleLine="true"
+                android:ellipsize="end"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                tools:ignore="HardcodedText" />
+
+            <TextView
+                android:id="@+id/clipboard_stack_space_btn"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:gravity="center"
+                android:paddingHorizontal="10dp"
+                android:layout_marginEnd="6dp"
+                android:text="Через пробел"
+                android:textSize="11.5sp"
+                tools:ignore="HardcodedText" />
+
+            <TextView
+                android:id="@+id/clipboard_stack_paste_btn"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:gravity="center"
+                android:paddingHorizontal="12dp"
+                android:text="Вставить"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                tools:ignore="HardcodedText" />
+        </LinearLayout>
+
+        <!-- In-panel Long-Press / 1-Tap Full-Size Preview & Smart Editor Overlay -->
         <LinearLayout
             android:id="@+id/clipboard_preview_overlay"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:orientation="vertical"
             android:paddingHorizontal="10dp"
-            android:paddingVertical="6dp"
+            android:paddingVertical="5dp"
             android:clickable="true"
             android:focusable="true"
             android:elevation="10dp"
@@ -111,13 +159,27 @@
                 android:layout_height="0dp"
                 android:layout_weight="1">
 
-                <ImageView
+                <helium314.keyboard.keyboard.clipboard.ClipboardAnnotateImageView
                     android:id="@+id/clipboard_preview_image"
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
                     android:scaleType="fitCenter"
                     android:visibility="gone"
                     android:contentDescription="@null" />
+
+                <TextView
+                    android:id="@+id/clipboard_preview_redact_hint"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="top|center_horizontal"
+                    android:layout_marginTop="6dp"
+                    android:paddingHorizontal="10dp"
+                    android:paddingVertical="3dp"
+                    android:singleLine="true"
+                    android:text="Проведите пальцем по данным, чтобы скрыть"
+                    android:textSize="11sp"
+                    android:visibility="gone"
+                    tools:ignore="HardcodedText" />
 
                 <ScrollView
                     android:id="@+id/clipboard_preview_text_scroll"
@@ -137,11 +199,28 @@
                 </ScrollView>
             </FrameLayout>
 
+            <HorizontalScrollView
+                android:id="@+id/clipboard_preview_atoms_scroll"
+                android:layout_width="match_parent"
+                android:layout_height="29dp"
+                android:layout_marginTop="4dp"
+                android:scrollbars="none"
+                android:overScrollMode="never"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:id="@+id/clipboard_preview_atoms_bar"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal" />
+            </HorizontalScrollView>
+
             <LinearLayout
                 android:id="@+id/clipboard_preview_actions"
                 android:layout_width="match_parent"
-                android:layout_height="34dp"
-                android:layout_marginTop="6dp"
+                android:layout_height="33dp"
+                android:layout_marginTop="5dp"
                 android:gravity="center_vertical"
                 android:orientation="horizontal" />
         </LinearLayout>

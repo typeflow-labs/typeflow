@@ -147,5 +147,41 @@ class ClipboardHistoryEntry(
     companion object {
         private val thumbnailCache = LruCache<String, Bitmap>(32)
         private val aspectCache = java.util.concurrent.ConcurrentHashMap<String, Float>()
+
+        @JvmStatic
+        fun invalidateCacheForFile(filename: String?) {
+            if (filename.isNullOrEmpty()) return
+            aspectCache.remove(filename)
+            val snapshot = thumbnailCache.snapshot().keys.filter { it.startsWith("$filename@") }
+            snapshot.forEach { thumbnailCache.remove(it) }
+        }
+
+        @JvmStatic
+        fun buildEditedBitmapContentInfo(context: Context, bitmap: Bitmap): InputContentInfoCompat? {
+            return runCatching {
+                if (!ClipboardDao.clipFilesDir.exists()) ClipboardDao.clipFilesDir.mkdirs()
+                // Clean up stale temporary edited files older than 15 minutes
+                val cutoff = System.currentTimeMillis() - 15 * 60 * 1000L
+                ClipboardDao.clipFilesDir.listFiles()?.forEach { f ->
+                    if (f.name.startsWith("edited_tmp_") && f.lastModified() < cutoff) {
+                        f.delete()
+                    }
+                }
+                val outFile = File(ClipboardDao.clipFilesDir, "edited_tmp_${System.currentTimeMillis()}.png")
+                outFile.outputStream().buffered().use { os ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, os)
+                }
+                val uri = FileProvider.getUriForFile(
+                    context,
+                    context.getString(R.string.clipboard_provider_authority),
+                    outFile
+                )
+                InputContentInfoCompat(
+                    uri,
+                    ClipDescription("Скриншот", arrayOf("image/png")),
+                    null
+                )
+            }.getOrNull()
+        }
     }
 }

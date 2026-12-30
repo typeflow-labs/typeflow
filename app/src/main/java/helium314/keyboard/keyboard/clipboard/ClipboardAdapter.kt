@@ -35,7 +35,8 @@ class ClipboardAdapter(
     val clipboardLayoutParams: ClipboardLayoutParams,
     val keyEventListener: OnKeyEventListener,
     private val onRequestPreview: (ClipboardHistoryEntry) -> Unit = {},
-    private val onCollectionMutated: () -> Unit = {}
+    private val onCollectionMutated: () -> Unit = {},
+    private val onStackSelectionChanged: (Int) -> Unit = {}
 ) : RecyclerView.Adapter<ClipboardAdapter.ViewHolder>() {
 
     var clipboardHistoryManager: ClipboardHistoryManager? = null
@@ -49,6 +50,40 @@ class ClipboardAdapter(
 
     private val displayEntries = ArrayList<ClipboardHistoryEntry>()
     private val pendingClearedIds = HashSet<Long>()
+    private val selectedStackIds = ArrayList<Long>()
+
+    var stackSelectMode: Boolean = false
+        private set
+
+    fun setStackSelectionMode(enabled: Boolean) {
+        if (stackSelectMode == enabled && (!enabled || selectedStackIds.isEmpty())) return
+        stackSelectMode = enabled
+        selectedStackIds.clear()
+        notifyDataSetChanged()
+        onStackSelectionChanged(0)
+    }
+
+    fun toggleStackSelection(id: Long): Boolean {
+        val entry = displayEntries.firstOrNull { it.id == id } ?: return false
+        if (entry.filename != null) return false
+        val idx = selectedStackIds.indexOf(id)
+        if (idx >= 0) {
+            selectedStackIds.removeAt(idx)
+        } else {
+            selectedStackIds.add(id)
+        }
+        notifyDataSetChanged()
+        onStackSelectionChanged(selectedStackIds.size)
+        return true
+    }
+
+    fun getSelectedStackEntries(): List<ClipboardHistoryEntry> {
+        val mgr = clipboardHistoryManager ?: return emptyList()
+        return selectedStackIds.mapNotNull { mgr.getHistoryEntryContent(it) }
+            .filter { it.filename == null && !it.text.isNullOrEmpty() }
+    }
+
+    fun selectedStackCount(): Int = selectedStackIds.size
 
     var pinnedIconResId = 0
     var itemBackgroundId = 0
@@ -153,6 +188,7 @@ class ClipboardAdapter(
         private val imageCardContainer: View = view.findViewById(R.id.clipboard_image_card_container)
         private val contentImageView: ImageView = view.findViewById(R.id.clipboard_entry_image_content)
         private val imageOverlayActions: View = view.findViewById(R.id.clipboard_image_overlay_actions)
+        private val imageExpandBtn: ImageButton = view.findViewById(R.id.clipboard_image_expand_btn)
         private val imagePinBtn: ImageButton = view.findViewById(R.id.clipboard_image_pin_btn)
         private val imageDeleteBtn: ImageButton = view.findViewById(R.id.clipboard_image_delete_btn)
         private val imageBadge: TextView = view.findViewById(R.id.clipboard_image_badge)
@@ -162,6 +198,7 @@ class ClipboardAdapter(
         private val badgeTextView: TextView = view.findViewById(R.id.clipboard_entry_badge_text)
         private val pinActionBtn: ImageButton = view.findViewById(R.id.clipboard_entry_pin_btn)
         private val deleteActionBtn: ImageButton = view.findViewById(R.id.clipboard_entry_delete_btn)
+        private val textStackBadge: TextView = view.findViewById(R.id.clipboard_entry_stack_badge)
         private val contentTextView: TextView = view.findViewById(R.id.clipboard_entry_text_content)
 
         init {
@@ -198,6 +235,13 @@ class ClipboardAdapter(
             imagePinBtn.setOnClickListener(togglePinListener)
             deleteActionBtn.setOnClickListener(deleteListener)
             imageDeleteBtn.setOnClickListener(deleteListener)
+            imageExpandBtn.setOnClickListener {
+                val id = itemView.tag as? Long ?: return@setOnClickListener
+                val entry = clipboardHistoryManager?.getHistoryEntryContent(id) ?: return@setOnClickListener
+                AudioAndHapticFeedbackManager.getInstance()
+                    .performHapticAndAudioFeedback(KeyCode.NOT_SPECIFIED, itemView, HapticEvent.KEY_PRESS)
+                onRequestPreview(entry)
+            }
         }
 
         fun setContent(historyEntry: ClipboardHistoryEntry?) {
@@ -260,6 +304,12 @@ class ClipboardAdapter(
                     cornerRadius = 13f * density
                     setColor(Color.argb(156, 16, 17, 22))
                 }
+                val expandVec = TypeFlowVectorIconDrawable(
+                    TypeFlowVectorIconDrawable.Kind.EXPAND_PREVIEW,
+                    Color.argb(235, 245, 246, 250),
+                    15.dpToPx(res)
+                )
+                imageExpandBtn.setImageDrawable(expandVec)
                 imagePinBtn.setColorFilter(if (pinned) accent else Color.argb(235, 245, 246, 250))
                 imageDeleteBtn.visibility = if (pinned) View.GONE else View.VISIBLE
                 imageDeleteBtn.setColorFilter(Color.argb(225, 245, 246, 250))
@@ -288,6 +338,11 @@ class ClipboardAdapter(
             val singleLine = rawText.replace(Regex("\\s+"), " ").trim()
             val otp = if (singleLine.isNotEmpty()) ClipboardHistoryManager.extractOtpCode(singleLine) else null
             val isUrl = singleLine.startsWith("http://", true) || singleLine.startsWith("https://", true)
+            val stackOrder = if (stackSelectMode) selectedStackIds.indexOf(historyEntry.id) else -1
+            val isStackPicked = stackOrder >= 0
+            val atoms = if (!pinned && otp == null && !isUrl && singleLine.length >= 16) {
+                ClipboardTextAtomizer.extractAtoms(rawText)
+            } else emptyList()
 
             itemView.background = buildOneUi9FrostedGlassDrawable(
                 baseColor = keyBg,
@@ -295,7 +350,7 @@ class ClipboardAdapter(
                 dark = dark,
                 cornerRadiusPx = cardRadiusPx,
                 density = density,
-                isActive = pinned,
+                isActive = pinned || isStackPicked,
                 subtleBorder = true
             )
 
@@ -303,7 +358,8 @@ class ClipboardAdapter(
             when {
                 pinned -> {
                     badgeTextView.setCompoundDrawablesRelative(null, null, null, null)
-                    badgeTextView.text = "Закреплено"
+                    val slashTrig = ClipboardSlashSnippets.getTriggerForPinnedEntry(itemView.context, historyEntry)
+                    badgeTextView.text = if (!slashTrig.isNullOrBlank()) "Закреп. · /$slashTrig" else "Закреплено"
                     badgeTextView.setTextColor(accent)
                 }
                 otp != null -> {
@@ -320,6 +376,18 @@ class ClipboardAdapter(
                     badgeTextView.text = "Ссылка$ageSuffix"
                     badgeTextView.setTextColor(hintCol)
                 }
+                atoms.any { it.kind == ClipboardTextAtomizer.AtomKind.BANK_CARD } -> {
+                    val icon = TypeFlowVectorIconDrawable(TypeFlowVectorIconDrawable.Kind.BANK_CARD, hintCol, vecSize)
+                    icon.setBounds(0, 0, vecSize, vecSize)
+                    badgeTextView.setCompoundDrawablesRelative(icon, null, null, null)
+                    badgeTextView.text = if (atoms.size >= 2) "Реквизиты (${atoms.size})$ageSuffix" else "Карта$ageSuffix"
+                    badgeTextView.setTextColor(hintCol)
+                }
+                atoms.size >= 2 -> {
+                    badgeTextView.setCompoundDrawablesRelative(null, null, null, null)
+                    badgeTextView.text = "Данные (${atoms.size})$ageSuffix"
+                    badgeTextView.setTextColor(hintCol)
+                }
                 else -> {
                     badgeTextView.setCompoundDrawablesRelative(null, null, null, null)
                     badgeTextView.text = (age.ifEmpty { "Текст" })
@@ -329,11 +397,34 @@ class ClipboardAdapter(
 
             pinnedIconView.visibility = if (pinned) View.VISIBLE else View.GONE
             pinnedIconView.setColorFilter(accent)
-            pinActionBtn.setColorFilter(
-                if (pinned) accent else Color.argb(136, Color.red(hintCol), Color.green(hintCol), Color.blue(hintCol))
-            )
-            deleteActionBtn.visibility = if (pinned) View.GONE else View.VISIBLE
-            deleteActionBtn.setColorFilter(Color.argb(144, Color.red(hintCol), Color.green(hintCol), Color.blue(hintCol)))
+            if (stackSelectMode) {
+                pinActionBtn.visibility = View.GONE
+                deleteActionBtn.visibility = View.GONE
+                textStackBadge.visibility = View.VISIBLE
+                if (isStackPicked) {
+                    textStackBadge.text = "${stackOrder + 1}"
+                    textStackBadge.setTextColor(Color.WHITE)
+                    textStackBadge.background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(accent)
+                    }
+                } else {
+                    textStackBadge.text = ""
+                    textStackBadge.background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.TRANSPARENT)
+                        setStroke(maxOf(1, Math.round(1.1f * density)), Color.argb(110, Color.red(hintCol), Color.green(hintCol), Color.blue(hintCol)))
+                    }
+                }
+            } else {
+                textStackBadge.visibility = View.GONE
+                pinActionBtn.visibility = View.VISIBLE
+                pinActionBtn.setColorFilter(
+                    if (pinned) accent else Color.argb(136, Color.red(hintCol), Color.green(hintCol), Color.blue(hintCol))
+                )
+                deleteActionBtn.visibility = if (pinned) View.GONE else View.VISIBLE
+                deleteActionBtn.setColorFilter(Color.argb(144, Color.red(hintCol), Color.green(hintCol), Color.blue(hintCol)))
+            }
 
             contentTextView.text = if (isUrl) {
                 ClipboardHistoryManager.formatCompactUrlChip(singleLine)
@@ -355,6 +446,13 @@ class ClipboardAdapter(
 
         override fun onClick(view: View) {
             val id = view.tag as? Long ?: return
+            if (stackSelectMode) {
+                if (toggleStackSelection(id)) {
+                    AudioAndHapticFeedbackManager.getInstance()
+                        .performHapticAndAudioFeedback(KeyCode.NOT_SPECIFIED, view, HapticEvent.KEY_PRESS)
+                    return
+                }
+            }
             keyEventListener.onKeyUp(id)
         }
 

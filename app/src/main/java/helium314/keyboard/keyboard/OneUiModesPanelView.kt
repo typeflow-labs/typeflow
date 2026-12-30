@@ -209,7 +209,12 @@ class TypeFlowVectorIconDrawable(
         KEY_CODE,
         LINK_CHAIN,
         PHOTO_FRAME,
-        EXPAND_PREVIEW
+        EXPAND_PREVIEW,
+        CROP_TRIM,
+        MOSAIC_REDACT,
+        STACK_LAYERS,
+        SLASH_TAG,
+        BANK_CARD
     }
 
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -309,6 +314,48 @@ class TypeFlowVectorIconDrawable(
                 path.moveTo(cx - a, cy + a)
                 path.lineTo(cx - s * 0.05f, cy + s * 0.05f)
                 canvas.drawPath(path, strokePaint)
+            }
+            Kind.CROP_TRIM -> {
+                val a = s * 0.28f
+                canvas.drawLine(cx - a, cy - a * 0.55f, cx + a * 0.55f, cy - a * 0.55f, strokePaint)
+                canvas.drawLine(cx + a * 0.55f, cy - a * 0.55f, cx + a * 0.55f, cy + a, strokePaint)
+                canvas.drawLine(cx - a * 0.55f, cy - a, cx - a * 0.55f, cy + a * 0.55f, strokePaint)
+                canvas.drawLine(cx - a * 0.55f, cy + a * 0.55f, cx + a, cy + a * 0.55f, strokePaint)
+            }
+            Kind.MOSAIC_REDACT -> {
+                val a = s * 0.27f
+                rect.set(cx - a, cy - a, cx + a, cy + a)
+                canvas.drawRoundRect(rect, s * 0.06f, s * 0.06f, strokePaint)
+                canvas.drawLine(cx, cy - a, cx, cy + a, strokePaint)
+                canvas.drawLine(cx - a, cy, cx + a, cy, strokePaint)
+            }
+            Kind.STACK_LAYERS -> {
+                val w = s * 0.29f
+                val h = s * 0.14f
+                path.moveTo(cx, cy - h * 1.45f)
+                path.lineTo(cx + w, cy - h * 0.35f)
+                path.lineTo(cx, cy + h * 0.75f)
+                path.lineTo(cx - w, cy - h * 0.35f)
+                path.close()
+                path.moveTo(cx - w, cy + h * 0.55f)
+                path.lineTo(cx, cy + h * 1.65f)
+                path.lineTo(cx + w, cy + h * 0.55f)
+                canvas.drawPath(path, strokePaint)
+            }
+            Kind.SLASH_TAG -> {
+                val w = s * 0.31f
+                val h = s * 0.25f
+                rect.set(cx - w, cy - h, cx + w, cy + h)
+                canvas.drawRoundRect(rect, s * 0.08f, s * 0.08f, strokePaint)
+                canvas.drawLine(cx + s * 0.08f, cy - h * 0.56f, cx - s * 0.08f, cy + h * 0.56f, strokePaint)
+            }
+            Kind.BANK_CARD -> {
+                val w = s * 0.33f
+                val h = s * 0.23f
+                rect.set(cx - w, cy - h, cx + w, cy + h)
+                canvas.drawRoundRect(rect, s * 0.065f, s * 0.065f, strokePaint)
+                canvas.drawLine(cx - w, cy - h * 0.18f, cx + w, cy - h * 0.18f, strokePaint)
+                canvas.drawLine(cx - w * 0.55f, cy + h * 0.38f, cx - w * 0.05f, cy + h * 0.38f, strokePaint)
             }
         }
     }

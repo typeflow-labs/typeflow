@@ -1367,6 +1367,14 @@ public class LatinIME extends InputMethodService implements
 
     @Override
     public void setSuggestions(final SuggestedWords suggestedWords) {
+        if (suggestedWords.getInputStyle() != InputStyle.UPDATE_BATCH
+                && suggestedWords.getInputStyle() != InputStyle.TAIL_BATCH
+                && tryShowSlashSnippetSuggestion()) {
+            if (hasSuggestionStripView() && mSettings.getCurrent().mAutoHideToolbar) {
+                mSuggestionStripView.setToolbarVisibility(false);
+            }
+            return;
+        }
         if (suggestedWords.isEmpty()) {
             // avoids showing clipboard suggestion when starting gesture typing
             // should be fine, as there will be another suggestion in a few ms
@@ -1397,12 +1405,24 @@ public class LatinIME extends InputMethodService implements
         updateStateAfterInputTransaction(completeInputTransaction);
     }
 
+    public boolean tryShowSlashSnippetSuggestion() {
+        if (!hasSuggestionStripView()) return false;
+        final CharSequence before = mInputLogic.mConnection.getTextBeforeCursor(24, 0);
+        final View slashView = mClipboardHistoryManager.getSlashSnippetSuggestionView(before, mSuggestionStripView);
+        if (slashView != null) {
+            mSuggestionStripView.setExternalSuggestionView(slashView, false);
+            return true;
+        }
+        return false;
+    }
+
     /**
      *  Checks if a recent clipboard suggestion is available. If available, it is set in suggestion strip.
      *  returns whether a clipboard suggestion has been set.
      */
     public boolean tryShowClipboardSuggestion() {
         if (!hasSuggestionStripView()) return false;
+        if (tryShowSlashSnippetSuggestion()) return true;
         View clipboardView = mClipboardHistoryManager.getClipboardSuggestionView(getCurrentInputEditorInfo(), mSuggestionStripView);
         if (clipboardView != null) {
             mSuggestionStripView.setExternalSuggestionView(clipboardView, false);
