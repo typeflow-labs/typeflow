@@ -17,7 +17,7 @@ public final class DeviceProtectedUtils {
     static final String TAG = DeviceProtectedUtils.class.getSimpleName();
     private static SharedPreferences prefs;
 
-    public static SharedPreferences getSharedPreferences(final Context context) {
+    public static synchronized SharedPreferences getSharedPreferences(final Context context) {
         if (prefs != null)
             return prefs;
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {

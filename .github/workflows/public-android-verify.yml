@@ -65,6 +65,23 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Cache & Pre-warm Robolectric Android-All Runtime JAR
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-m2-16-13921718-i7
+
+      - name: Pre-fetch Robolectric Android-All JAR with retry
+        run: |
+          ROBO_DIR="$HOME/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7"
+          ROBO_JAR="$ROBO_DIR/android-all-instrumented-16-robolectric-13921718-i7.jar"
+          if [ ! -s "$ROBO_JAR" ]; then
+            mkdir -p "$ROBO_DIR"
+            curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
+              "https://repo1.maven.org/maven2/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7/android-all-instrumented-16-robolectric-13921718-i7.jar" \
+              -o "$ROBO_JAR"
+          fi
+
       - name: Ensure Android SDK licenses & gradlew permissions
         run: |
           chmod +x gradlew

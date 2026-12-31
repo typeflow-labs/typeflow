@@ -18,9 +18,7 @@ import helium314.keyboard.latin.utils.prefs
 import helium314.keyboard.latin.utils.upgradeToolbarPrefs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 
 class App : Application() {
     override fun onCreate() {
@@ -31,22 +29,18 @@ class App : Application() {
         AudioAndHapticFeedbackManager.init(ctx) // must run before Settings.init(ctx) checks hasVibrator()!
         runCatching { NeuralImeBridge.applyModernUiAndHapticsMigration(ctx) }
 
+        // Run < 3 ms core in-memory initializers deterministically on the main thread
+        // (avoids multi-thread SharedPreferences races and sibling-job cancellation in Robolectric & cold boot)
+        Defaults.initDynamicDefaults(ctx)
+        Settings.init(ctx)
+        SubtypeSettings.init(ctx)
+        RichInputMethodManager.init(ctx)
+        runCatching { checkVersionUpgrade(ctx) }
+        runCatching { FoldableUtils.init(ctx) }
+        runCatching { if (BuildConfig.DEBUG) upgradeToolbarPrefs(prefs()) }
+        runCatching { transferOldPinnedClips(ctx) } // todo: remove in a few months, maybe end 2026
+
         val scope = CoroutineScope(Dispatchers.Default)
-        // other inits can be in parallel, except what depends on SubtypeSettings
-        val jobs = listOf(
-            scope.launch {
-                SubtypeSettings.init(ctx)
-                RichInputMethodManager.init(ctx)
-                checkVersionUpgrade(ctx)
-            },
-            scope.launch { FoldableUtils.init(ctx) },
-            scope.launch { Settings.init(ctx) },
-            // upgrade toolbar on every debug apk start because we may work on adding a new toolbar key
-            scope.launch { if (BuildConfig.DEBUG) upgradeToolbarPrefs(prefs()) },
-            scope.launch { transferOldPinnedClips(ctx) }, // todo: remove in a few months, maybe end 2026
-            scope.launch { Defaults.initDynamicDefaults(ctx) }
-        )
-        runBlocking { jobs.joinAll() } // word should be finished before anything else is started
 
         scope.launch { // do some uncritical work in background for faster startup
             runCatching { NeuralImeBridge.initAsync(this@App) }

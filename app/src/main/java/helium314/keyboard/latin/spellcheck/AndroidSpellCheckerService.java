@@ -80,6 +80,13 @@ public final class AndroidSpellCheckerService extends SpellCheckerService
     @Override
     public void onCreate() {
         super.onCreate();
+        if (!Settings.getInstance().isInitialized()) {
+            Settings.init(this);
+        }
+        if (!helium314.keyboard.latin.RichInputMethodManager.isInitialized()) {
+            SubtypeSettings.INSTANCE.init(this);
+            helium314.keyboard.latin.RichInputMethodManager.Companion.init(this);
+        }
         mRecommendedThreshold = Float.parseFloat(getString(R.string.spellchecker_recommended_threshold_value));
         final SharedPreferences prefs = KtxKt.prefs(this);
         prefs.registerOnSharedPreferenceChangeListener(this);

@@ -487,6 +487,13 @@ public class LatinIME extends InputMethodService implements
 
     @Override
     public void onCreate() {
+        if (!mSettings.isInitialized()) {
+            Settings.init(this);
+        }
+        if (!RichInputMethodManager.isInitialized()) {
+            SubtypeSettings.INSTANCE.init(this);
+            RichInputMethodManager.Companion.init(this);
+        }
         helium314.keyboard.latin.neural.NeuralImeBridge.applyModernUiAndHapticsMigration(this);
         mSettings.startListener();
         KeyboardIconsSet.Companion.getInstance().loadIcons(this);

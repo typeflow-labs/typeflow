@@ -256,8 +256,14 @@ public final class Settings implements SharedPreferences.OnSharedPreferenceChang
         mPrefs.registerOnSharedPreferenceChangeListener(this);
     }
 
+    public boolean isInitialized() {
+        return mPrefs != null;
+    }
+
     public void onDestroy() {
-        mPrefs.unregisterOnSharedPreferenceChangeListener(this);
+        if (mPrefs != null) {
+            mPrefs.unregisterOnSharedPreferenceChangeListener(this);
+        }
     }
 
     @Override
@@ -306,11 +312,18 @@ public final class Settings implements SharedPreferences.OnSharedPreferenceChang
     }
 
     public void stopListener() {
-        mPrefs.unregisterOnSharedPreferenceChangeListener(this);
+        if (mPrefs != null) {
+            mPrefs.unregisterOnSharedPreferenceChangeListener(this);
+        }
     }
 
     public void startListener() {
-        mPrefs.registerOnSharedPreferenceChangeListener(this);
+        if (mPrefs == null && mContext != null) {
+            mPrefs = KtxKt.prefs(mContext);
+        }
+        if (mPrefs != null) {
+            mPrefs.registerOnSharedPreferenceChangeListener(this);
+        }
     }
 
     public SettingsValues getCurrent() {
