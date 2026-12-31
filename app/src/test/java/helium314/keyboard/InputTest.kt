@@ -18,6 +18,8 @@ import kotlin.test.assertEquals
 // todo: expand with swipe & touch stuff
 @RunWith(RobolectricTestRunner::class)
 @Config(shadows = [
+    ShadowLocaleManagerCompat::class,
+    ShadowInputMethodManager2::class,
     ShadowInputMethodService::class,
     ShadowLooper::class,
 ])

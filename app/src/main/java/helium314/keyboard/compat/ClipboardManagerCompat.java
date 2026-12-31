@@ -23,12 +23,17 @@ public class ClipboardManagerCompat {
     }
 
     public static Long getClipTimestamp(ClipData cd) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        final long raw = getRawClipTimestamp(cd);
+        return raw > 0L ? raw : System.currentTimeMillis();
+    }
+
+    public static long getRawClipTimestamp(final ClipData cd) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && cd != null && cd.getDescription() != null) {
             final long timestamp = cd.getDescription().getTimestamp();
-            if (timestamp > 0) // timestamp is 0 if not set
+            if (timestamp > 0L) // timestamp is 0 if not set by the OS clipboard service
                 return timestamp;
         }
-        return System.currentTimeMillis();
+        return 0L;
     }
 
     public static Boolean getClipSensitivity(final ClipDescription cd) {

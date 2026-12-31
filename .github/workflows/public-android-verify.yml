@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   verify-public-android-shell:
-    name: JDK 21 Build, Clipboard 3.0 Unit Tests & Zero-Internet Gate
+    name: JDK 21 Build, Full 215+ Unit Test Suite & Zero-Internet Gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -72,9 +72,9 @@ jobs:
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           fi
 
-      - name: Assemble DebugNoMinify APK & Run Clipboard 3.0 Unit Tests
+      - name: Assemble DebugNoMinify APK & Run Full 215+ Android Unit Test Suite
         run: |
-          ./gradlew assembleDebugNoMinify :app:testDebugNoMinifyUnitTest --tests "helium314.keyboard.keyboard.clipboard.Clipboard3FeaturesTest"
+          ./gradlew assembleDebugNoMinify :app:testDebugNoMinifyUnitTest
 
       - name: Verify Zero INTERNET Permission in Merged Manifest
         run: |

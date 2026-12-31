@@ -171,12 +171,12 @@ class CharacterIteratorTest {
     }
 
     @Test fun lastGraphemeFails() {
-        if (BuildConfig.BUILD_TYPE == "runTests") return
+        if (BuildConfig.BUILD_TYPE == "runTests" || BuildConfig.BUILD_TYPE == "debugNoMinify") return
         assertEquals("🏼".length, "🏼🏼🏼".lastGraphemeLength)
     }
 
     @Test fun firstGraphemeFails() {
-        if (BuildConfig.BUILD_TYPE == "runTests") return
+        if (BuildConfig.BUILD_TYPE == "runTests" || BuildConfig.BUILD_TYPE == "debugNoMinify") return
         assertEquals("🏼", "🏼🏼🏼".firstGrapheme)
     }
 

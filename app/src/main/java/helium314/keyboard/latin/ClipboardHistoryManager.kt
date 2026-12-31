@@ -97,7 +97,7 @@ class ClipboardHistoryManager(
         clipboardManager.addPrimaryClipChangedListener(this)
         clipboardDao = ClipboardDao.getInstance(latinIME)
         registerLiveScreenshotObserver()
-        if (latinIME.mSettings.current.mClipboardHistoryEnabled) {
+        if (latinIME.mSettings.current?.mClipboardHistoryEnabled == true) {
             fetchPrimaryClip()
             syncRecentMediaStoreScreenshotsAsync(retryAttempt = 0)
         }
@@ -197,7 +197,8 @@ class ClipboardHistoryManager(
             val clipData = clipboardManager.primaryClip ?: return false
             if (clipData.itemCount == 0) return false
             val desc = clipData.description
-            val clipTs = ClipboardManagerCompat.getClipTimestamp(clipData)
+            val clipTs = ClipboardManagerCompat.getRawClipTimestamp(clipData)
+            val nowMs = clockMillis()
             for (idx in 0 until minOf(clipData.itemCount, 3)) {
                 val item = clipData.getItemAt(idx) ?: continue
                 // 1. Always check image URI FIRST — never call coerceToText() on an image URI!
@@ -206,7 +207,7 @@ class ClipboardHistoryManager(
                     if (maySaveFromUri(imgUri, latinIME)) {
                         val imgKey = "$imgUri@$clipTs"
                         if (imgKey != lastSyncedImageKey) {
-                            val ts = if (clipTs > 0L) clipTs else System.currentTimeMillis()
+                            val ts = if (clipTs > 0L) clipTs else nowMs
                             val saved = clipboardDao?.addClipUri(
                                 ts,
                                 false,
@@ -231,7 +232,7 @@ class ClipboardHistoryManager(
                     if (isSens) {
                         if (idx == 0) {
                             ephemeralSensitiveText = rawText
-                            ephemeralSensitiveExpiresAt = System.currentTimeMillis() + SENSITIVE_TTL_MILLIS
+                            ephemeralSensitiveExpiresAt = nowMs + SENSITIVE_TTL_MILLIS
                             dontShowCurrentSuggestion = false
                             discoveredNewPrimary = true
                         }
@@ -257,10 +258,10 @@ class ClipboardHistoryManager(
                             discoveredNewPrimary = true
                         }
                     }
-                    val ts = if (clipTs > 0L) clipTs else (System.currentTimeMillis() - idx * 50L)
+                    val ts = if (clipTs > 0L) clipTs else (nowMs - idx * 50L)
                     clipboardDao?.addClip(ts, false, rawText)
                 } else if (!isIncognitoActive() && idx == 0 && item.uri != null && desc != null && maySaveFromUri(item.uri, latinIME)) {
-                    val ts = if (clipTs > 0L) clipTs else System.currentTimeMillis()
+                    val ts = if (clipTs > 0L) clipTs else nowMs
                     clipboardDao?.addClipUri(ts, false, item.uri, desc, latinIME)
                 }
             }
@@ -349,21 +350,7 @@ class ClipboardHistoryManager(
                         val effectiveEventMs = maxOf(dateAddedMs, dateModMs).takeIf { it > 0L } ?: nowMs
 
                         val isPartialUserSelected = ClipboardPermissionActivity.hasPartialOnlyMediaPermission(latinIME)
-                        val looksLikeScreenshot = isPartialUserSelected ||
-                            displayName.contains("screenshot", ignoreCase = true) ||
-                            displayName.contains("скриншот", ignoreCase = true) ||
-                            displayName.contains("screen_shot", ignoreCase = true) ||
-                            displayName.contains("screencapture", ignoreCase = true) ||
-                            displayName.contains("screen_capture", ignoreCase = true) ||
-                            displayName.contains("smartselect", ignoreCase = true) ||
-                            displayName.contains("smart_select", ignoreCase = true) ||
-                            displayName.contains("aiselect", ignoreCase = true) ||
-                            displayName.contains("ai_select", ignoreCase = true) ||
-                            displayName.contains("снимок", ignoreCase = true) ||
-                            relPath.contains("screenshot", ignoreCase = true) ||
-                            relPath.contains("скриншот", ignoreCase = true) ||
-                            relPath.contains("smartselect", ignoreCase = true) ||
-                            relPath.contains("captures", ignoreCase = true)
+                        val looksLikeScreenshot = isScreenshotOrSmartSelectMedia(displayName, relPath, isPartialUserSelected)
                         if (!looksLikeScreenshot) continue
 
                         if (isPending || fileSize <= 0L) {
@@ -437,15 +424,16 @@ class ClipboardHistoryManager(
         if (clipData.itemCount == 0) return
         val clipItem = clipData.getItemAt(0) ?: return
         val description = clipData.description
-        val rawTs = ClipboardManagerCompat.getClipTimestamp(clipData)
-        val timeStamp = maxOf(rawTs, System.currentTimeMillis())
+        val rawTs = ClipboardManagerCompat.getRawClipTimestamp(clipData)
+        val nowMs = clockMillis()
+        val timeStamp = maxOf(rawTs, nowMs)
 
         val isSens = runCatching { ClipboardManagerCompat.getClipSensitivity(description) }.getOrNull() == true
         if (isSens) {
             val secret = extractPureText(clipItem, description)?.takeIf { it.isNotBlank() }
             if (secret != null) {
                 ephemeralSensitiveText = secret
-                ephemeralSensitiveExpiresAt = System.currentTimeMillis() + SENSITIVE_TTL_MILLIS
+                ephemeralSensitiveExpiresAt = nowMs + SENSITIVE_TTL_MILLIS
             }
             return
         }
@@ -590,7 +578,15 @@ class ClipboardHistoryManager(
     private fun isClipSensitive(inputType: Int): Boolean {
         runCatching { ClipboardManagerCompat.getClipSensitivity(clipboardManager.primaryClip?.description) }
             .getOrNull()?.let { return it }
-        return InputTypeUtils.isPasswordInputType(inputType)
+        return InputTypeUtils.isAnyPasswordInputType(inputType)
+    }
+
+    internal fun hasActiveEphemeralSensitiveClip(): Boolean {
+        val now = clockMillis()
+        if (ephemeralSensitiveText != null && now >= ephemeralSensitiveExpiresAt) {
+            ephemeralSensitiveText = null
+        }
+        return ephemeralSensitiveText != null && now < ephemeralSensitiveExpiresAt
     }
 
     /**
@@ -611,7 +607,8 @@ class ClipboardHistoryManager(
         val matches = ClipboardSlashSnippets.findMatchingSnippets(latinIME, allEntries, query)
         if (matches.isEmpty()) return null
 
-        val colors = latinIME.mSettings.current.mColors
+        val curSettings = latinIME.mSettings.current ?: return null
+        val colors = curSettings.mColors
         val stripBg = colors.get(ColorType.STRIP_BACKGROUND)
         val keyBg = colors.get(ColorType.KEY_BACKGROUND)
         val textCol = colors.get(ColorType.KEY_TEXT)
@@ -695,17 +692,18 @@ class ClipboardHistoryManager(
     fun getClipboardSuggestionView(editorInfo: EditorInfo?, parent: ViewGroup?): View? {
         clipboardSuggestionView = null
 
-        if (!this::clipboardManager.isInitialized || !latinIME.mSettings.current.mSuggestClipboardContent) return null
+        val curSettings = latinIME.mSettings.current ?: return null
+        if (!this::clipboardManager.isInitialized || !curSettings.mSuggestClipboardContent) return null
         if (dontShowCurrentSuggestion || parent == null) return null
 
-        val now = System.currentTimeMillis()
+        val now = clockMillis()
         val inputType = editorInfo?.inputType ?: InputType.TYPE_NULL
 
         // Check primaryClip first; also check latest recent image in ClipboardDao (e.g. fresh Samsung screenshot!)
         val clipData = try { clipboardManager.primaryClip } catch (_: Throwable) { null }
         val clipItem = if (clipData != null && clipData.itemCount > 0) clipData.getItemAt(0) else null
         val clipDesc = clipData?.description
-        val rawClipTs = if (clipData != null) ClipboardManagerCompat.getClipTimestamp(clipData) else 0L
+        val rawClipTs = if (clipData != null) ClipboardManagerCompat.getRawClipTimestamp(clipData) else 0L
         val clipTs = if (rawClipTs > 0L) rawClipTs else now
 
         val primaryImgUri = if (clipItem != null) extractImageUri(clipItem, clipDesc) else null
@@ -801,7 +799,7 @@ class ClipboardHistoryManager(
                 return null
             }
 
-            val colors = latinIME.mSettings.current.mColors
+            val colors = curSettings.mColors
             val iconSize = 16.dpToPx(latinIME.resources)
             val iconColor = colors.get(ColorType.CLIPBOARD_SUGGESTION_ICON)
 
@@ -897,7 +895,7 @@ class ClipboardHistoryManager(
         closeButton.scaleY = 0.78f
         closeButton.setOnClickListener { removeClipboardSuggestion() }
 
-        val colors = latinIME.mSettings.current.mColors
+        val colors = curSettings.mColors
         val dark = isDarkColor(colors.get(ColorType.STRIP_BACKGROUND))
         textView.setTextColor(colors.get(ColorType.KEY_TEXT))
         colors.setColor(closeButton, ColorType.REMOVE_SUGGESTION_ICON)
@@ -934,8 +932,42 @@ class ClipboardHistoryManager(
 
         private var dontShowCurrentSuggestion: Boolean = false
 
+        @JvmStatic
+        internal var clockMillis: () -> Long = { System.currentTimeMillis() }
+
         const val RECENT_TIME_MILLIS = 3 * 60 * 1000L // 3 minutes (for inline clipboard chip)
         const val SENSITIVE_TTL_MILLIS = 60 * 1000L   // 60 seconds RAM-only TTL for password manager clips
+
+        private val SCREENSHOT_OR_SMART_SELECT_TOKENS = listOf(
+            "screenshot",
+            "скриншот",
+            "screen_shot",
+            "screencapture",
+            "screen_capture",
+            "smartselect",
+            "smart_select",
+            "aiselect",
+            "ai_select",
+            "снимок"
+        )
+
+        @JvmStatic
+        fun isScreenshotOrSmartSelectMedia(
+            displayName: String?,
+            relativePath: String?,
+            isPartialUserSelected: Boolean = false
+        ): Boolean {
+            if (isPartialUserSelected) return true
+            val name = displayName.orEmpty()
+            val path = relativePath.orEmpty()
+            if (SCREENSHOT_OR_SMART_SELECT_TOKENS.any { token ->
+                    name.contains(token, ignoreCase = true) || path.contains(token, ignoreCase = true)
+                }
+            ) {
+                return true
+            }
+            return path.contains("captures", ignoreCase = true)
+        }
 
         private val TRACKING_QUERY_PARAMS = setOf(
             "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id", "utm_referrer",

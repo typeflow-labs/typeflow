@@ -24,8 +24,8 @@ android {
         applicationId = "com.typeflow.keyboard"
         minSdk = 24
         targetSdk = 37
-        versionCode = 4500
-        versionName = "1.9.0"
+        versionCode = 4501
+        versionName = "1.9.1"
         ndk {
             abiFilters.clear()
             abiFilters.addAll(listOf("arm64-v8a"))
@@ -141,6 +141,9 @@ android {
     testOptions {
         unitTests {
             isIncludeAndroidResources = true
+            all {
+                it.jvmArgs("-Xmx2048m")
+            }
         }
     }
 

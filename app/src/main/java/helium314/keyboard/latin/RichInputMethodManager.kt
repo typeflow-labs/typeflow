@@ -151,9 +151,10 @@ class RichInputMethodManager private constructor() {
         LanguageOnSpacebarUtils.setEnabledSubtypes(SubtypeSettings.getEnabledSubtypes(true))
 
         // TODO: Update an icon for shortcut IME
-        shortcuts = inputMethodManager.shortcutInputMethodsAndSubtypes.entries.flatMap { (imi, subtypes) ->
-            subtypes.map { Shortcut(imi, it) }
-        }
+        shortcuts = (inputMethodManager.shortcutInputMethodsAndSubtypes as Map<InputMethodInfo, List<InputMethodSubtype>?>?)
+            ?.entries
+            ?.flatMap { (imi, subtypes) -> subtypes.orEmpty().map { Shortcut(imi, it) } }
+            .orEmpty()
         if (DEBUG) {
             val new = shortcuts.joinToString("; ") { "${it.imi.id}: ${it.subtype.locale()}, ${it.subtype.mode}" }
             Log.d(TAG, ("Update shortcut IMEs to: $new"))

@@ -56,8 +56,8 @@ public final class InputAttributes {
         mTargetApplicationPackageName = null != editorInfo ? editorInfo.packageName : null;
         mInputType = AppWorkarounds.INSTANCE.adjustInputType(null != editorInfo ? editorInfo.inputType : 0, mTargetApplicationPackageName);
         final int inputClass = mInputType & InputType.TYPE_MASK_CLASS;
-        // Only treat true masked password inputs as password fields; browsers/search bars use VISIBLE_PASSWORD to hide red spellcheck!
-        mIsPasswordField = InputTypeUtils.isPasswordInputType(mInputType);
+        // Treat both masked and revealed (VISIBLE_PASSWORD) password fields as password fields so composing spans and online learning are strictly disabled.
+        mIsPasswordField = InputTypeUtils.isAnyPasswordInputType(mInputType);
         if (inputClass != InputType.TYPE_CLASS_TEXT) {
             // If we are not looking at a TYPE_CLASS_TEXT field, the following strange
             // cases may arise, so we do a couple sanity checks for them. If it's a
@@ -81,7 +81,8 @@ public final class InputAttributes {
             mShouldShowVoiceInputKey = false;
             mDisableGestureFloatingPreviewText = false;
             mIsGeneralTextInput = false;
-            mNoLearning = false;
+            mNoLearning = editorInfo != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    && (editorInfo.imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0;
             return;
         }
 

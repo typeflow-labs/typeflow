@@ -2,6 +2,8 @@
 package helium314.keyboard.latin.neural
 
 import android.content.Context
+import android.text.InputType
+import android.view.inputmethod.EditorInfo
 import androidx.core.content.edit
 import helium314.keyboard.keyboard.Keyboard
 import helium314.keyboard.keyboard.KeyboardSwitcher
@@ -13,6 +15,7 @@ import helium314.keyboard.latin.common.ComposedData
 import helium314.keyboard.latin.dictionary.Dictionary
 import helium314.keyboard.latin.settings.Settings
 import helium314.keyboard.latin.suggestions.SuggestedWordInfo
+import helium314.keyboard.latin.utils.InputTypeUtils
 import helium314.keyboard.latin.utils.Log
 import helium314.keyboard.latin.utils.SubtypeSettings
 import helium314.keyboard.latin.utils.ToolbarKey
@@ -43,10 +46,126 @@ object NeuralImeBridge {
     const val PREF_NEURAL_AUTOCORRECT_MODE = "neural_ime_autocorrect_mode"
     private const val PREF_UI_POLISH_MIGRATION_VERSION = "neural_ime_ui_polish_version"
     private const val CURRENT_UI_POLISH_VERSION = 12
+    const val MIN_CAPSULE_HEADER_BYTES = 17L
+    private val VALID_CAPSULE_MAGICS = setOf("NUP4", "NUP5", "NUP6")
+
+    data class PackedLiveLayout(
+        val lang: String,
+        val kbWidth: Float,
+        val kbHeight: Float,
+        val codes: IntArray,
+        val cx: FloatArray,
+        val cy: FloatArray,
+        val rx: FloatArray,
+        val ry: FloatArray,
+        val numKeys: Int
+    )
+
+    internal interface NativeBackend {
+        fun isAvailableAndReady(): Boolean
+        fun setPolicyFlags(preferEOverYo: Boolean, abstentionGate: Boolean, tttEnabled: Boolean, dualLayout: Boolean)
+        fun setAutocorrectMode(mode: Int)
+        fun setIncognitoMode(incognito: Boolean)
+        fun setAppPackage(packageName: String)
+        fun updateLayout(
+            lang: String,
+            kbWidth: Float,
+            kbHeight: Float,
+            codes: IntArray,
+            cx: FloatArray,
+            cy: FloatArray,
+            rx: FloatArray,
+            ry: FloatArray,
+            numKeys: Int
+        )
+        fun decodeSwipe(xs: IntArray, ys: IntArray, ts: IntArray, numPoints: Int, contextText: String): Array<String>
+        fun decodeTaps(
+            xs: IntArray?,
+            ys: IntArray?,
+            ts: IntArray?,
+            numTaps: Int,
+            typedWord: String,
+            contextText: String
+        ): Array<String>
+        fun onWordCommitted(word: String, contextText: String, tapXs: IntArray?, tapYs: IntArray?, numTaps: Int)
+        fun onBackspaceUnlearn(cancelledWord: String)
+        fun revertAutocorrectAndShield(origWord: String, correctedWord: String)
+        fun consumeLearningEvent(): String
+        fun addUserWord(word: String, addShield: Boolean): Boolean
+        fun removeUserWord(word: String): Boolean
+        fun getLearnedWordsJson(maxItems: Int): String
+        fun exportMemoryCapsule(dstPath: String): Boolean
+        fun importMemoryCapsule(srcPath: String, merge: Boolean): Boolean
+    }
+
+    private object JniNativeBackend : NativeBackend {
+        override fun isAvailableAndReady(): Boolean =
+            NeuralImeJni.isLibraryLoaded && runCatching { NeuralImeJni.nativeIsReady() }.getOrDefault(false)
+
+        override fun setPolicyFlags(
+            preferEOverYo: Boolean,
+            abstentionGate: Boolean,
+            tttEnabled: Boolean,
+            dualLayout: Boolean
+        ) = NeuralImeJni.nativeSetPolicyFlags(preferEOverYo, abstentionGate, tttEnabled, dualLayout)
+
+        override fun setAutocorrectMode(mode: Int) = NeuralImeJni.nativeSetAutocorrectMode(mode)
+        override fun setIncognitoMode(incognito: Boolean) = NeuralImeJni.nativeSetIncognitoMode(incognito)
+        override fun setAppPackage(packageName: String) = NeuralImeJni.nativeSetAppPackage(packageName)
+
+        override fun updateLayout(
+            lang: String,
+            kbWidth: Float,
+            kbHeight: Float,
+            codes: IntArray,
+            cx: FloatArray,
+            cy: FloatArray,
+            rx: FloatArray,
+            ry: FloatArray,
+            numKeys: Int
+        ) = NeuralImeJni.nativeUpdateLayout(lang, kbWidth, kbHeight, codes, cx, cy, rx, ry, numKeys)
+
+        override fun decodeSwipe(xs: IntArray, ys: IntArray, ts: IntArray, numPoints: Int, contextText: String): Array<String> =
+            NeuralImeJni.nativeDecodeSwipe(xs, ys, ts, numPoints, contextText)
+
+        override fun decodeTaps(
+            xs: IntArray?,
+            ys: IntArray?,
+            ts: IntArray?,
+            numTaps: Int,
+            typedWord: String,
+            contextText: String
+        ): Array<String> = NeuralImeJni.nativeDecodeTaps(xs, ys, ts, numTaps, typedWord, contextText)
+
+        override fun onWordCommitted(word: String, contextText: String, tapXs: IntArray?, tapYs: IntArray?, numTaps: Int) =
+            NeuralImeJni.nativeOnWordCommitted(word, contextText, tapXs, tapYs, numTaps)
+
+        override fun onBackspaceUnlearn(cancelledWord: String) = NeuralImeJni.nativeOnBackspaceUnlearn(cancelledWord)
+
+        override fun revertAutocorrectAndShield(origWord: String, correctedWord: String) =
+            NeuralImeJni.nativeRevertAutocorrectAndShield(origWord, correctedWord)
+
+        override fun consumeLearningEvent(): String = NeuralImeJni.nativeConsumeLearningEvent()
+        override fun addUserWord(word: String, addShield: Boolean): Boolean = NeuralImeJni.nativeAddUserWord(word, addShield)
+        override fun removeUserWord(word: String): Boolean = NeuralImeJni.nativeRemoveUserWord(word)
+        override fun getLearnedWordsJson(maxItems: Int): String = NeuralImeJni.nativeGetLearnedWordsJson(maxItems)
+        override fun exportMemoryCapsule(dstPath: String): Boolean = NeuralImeJni.nativeExportMemoryCapsule(dstPath)
+        override fun importMemoryCapsule(srcPath: String, merge: Boolean): Boolean =
+            NeuralImeJni.nativeImportMemoryCapsule(srcPath, merge)
+    }
+
+    @Volatile
+    internal var backendOverride: NativeBackend? = null
+    @Volatile
+    internal var runCommitsInlineForTests: Boolean = false
+
+    private fun backend(): NativeBackend = backendOverride ?: JniNativeBackend
 
     private val initStarted = AtomicBoolean(false)
     @Volatile
     private var neuralMasterEnabled: Boolean = true
+    @Volatile
+    private var learningFrozenByPrivacy: Boolean = false
     @Volatile
     private var lastSyncedKeyboardHash: Int = 0
     @Volatile
@@ -57,6 +176,18 @@ object NeuralImeBridge {
     private var lastTapTs: IntArray? = null
     @Volatile
     private var lastTapCount: Int = 0
+
+    internal fun clearTapHistoryBuffer() {
+        lastTapCount = 0
+        lastTapXs = null
+        lastTapYs = null
+        lastTapTs = null
+    }
+
+    internal fun pendingTapBufferCount(): Int = lastTapCount
+    internal fun resetSyncedLayoutCache() {
+        lastSyncedKeyboardHash = 0
+    }
 
     private val neuralDictRu = object : Dictionary(Dictionary.TYPE_MAIN, Locale("ru")) {
         override fun getSuggestions(
@@ -148,17 +279,19 @@ object NeuralImeBridge {
         runCatching { TouchDatasetCollector.ensureInitialized(context) }
         if (!NeuralImeJni.isLibraryLoaded) return
         if (!initStarted.compareAndSet(false, true)) return
-        val appCtx = context.applicationContext
+        val appCtx = context.applicationContext ?: context
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 // Canonical version-independent profile file so future APK patches never orphan user memory!
-                val saveFile = File(appCtx.filesDir, "neural_user_profile_live.nup")
+                val filesRoot = appCtx.filesDir ?: return@launch
+                filesRoot.mkdirs()
+                val saveFile = File(filesRoot, "neural_user_profile_live.nup")
                 if (!saveFile.exists()) {
                     val legacyCandidates = listOf(
-                        File(appCtx.filesDir, "neural_user_profile_v5.bin"),
-                        File(appCtx.filesDir, "neural_user_profile_v4.bin")
+                        File(filesRoot, "neural_user_profile_v5.bin"),
+                        File(filesRoot, "neural_user_profile_v4.bin")
                     )
-                    val foundLegacy = legacyCandidates.firstOrNull { it.isFile && it.length() > 16L }
+                    val foundLegacy = legacyCandidates.firstOrNull { hasValidMemoryCapsuleMagic(it) }
                     if (foundLegacy != null) {
                         runCatching {
                             foundLegacy.copyTo(saveFile, overwrite = true)
@@ -179,32 +312,66 @@ object NeuralImeBridge {
     }
 
     @JvmStatic
+    fun shouldFreezeLearningForEditor(editorInfo: EditorInfo?, incognitoFromSettings: Boolean = false): Boolean {
+        if (incognitoFromSettings) return true
+        if (editorInfo == null) return false
+        val it = editorInfo.inputType
+        if (InputTypeUtils.isAnyPasswordInputType(it)) return true
+        if ((editorInfo.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0) return true
+        val inputClass = it and InputType.TYPE_MASK_CLASS
+        if (inputClass == InputType.TYPE_CLASS_NUMBER ||
+            inputClass == InputType.TYPE_CLASS_PHONE ||
+            inputClass == InputType.TYPE_CLASS_DATETIME
+        ) {
+            return true
+        }
+        return false
+    }
+
+    @JvmStatic
+    fun isLearningFrozen(): Boolean = learningFrozenByPrivacy
+
+    @JvmStatic
+    fun onEditorFocused(editorInfo: EditorInfo?, incognitoFromSettings: Boolean = false) {
+        val freeze = shouldFreezeLearningForEditor(editorInfo, incognitoFromSettings)
+        syncIncognitoMode(freeze)
+        onAppFocused(editorInfo?.packageName)
+    }
+
+    @JvmStatic
     fun applyPrefsToNative(context: Context) {
         val p = context.prefs()
         neuralMasterEnabled = p.getBoolean(PREF_NEURAL_ENABLED, true)
-        if (!isReady()) return
-        NeuralImeJni.nativeSetPolicyFlags(
+        val b = backend()
+        if (!b.isAvailableAndReady() || !neuralMasterEnabled) return
+        b.setPolicyFlags(
             preferEOverYo = p.getBoolean(PREF_NEURAL_NO_YO, true),
             abstentionGate = p.getBoolean(PREF_NEURAL_ABSTENTION_GATE, true),
             tttEnabled = p.getBoolean(PREF_NEURAL_TTT_LEARNING, true),
             dualLayout = p.getBoolean(PREF_NEURAL_DUAL_LAYOUT, true)
         )
-        NeuralImeJni.nativeSetAutocorrectMode(p.getInt(PREF_NEURAL_AUTOCORRECT_MODE, 1).coerceIn(0, 2))
+        b.setAutocorrectMode(p.getInt(PREF_NEURAL_AUTOCORRECT_MODE, 1).coerceIn(0, 2))
         runCatching {
-            NeuralImeJni.nativeSetIncognitoMode(Settings.getValues().mIncognitoModeEnabled)
+            val incog = learningFrozenByPrivacy || (Settings.getValues()?.mIncognitoModeEnabled == true)
+            b.setIncognitoMode(incog)
         }
     }
 
     @JvmStatic
     fun syncIncognitoMode(enabled: Boolean) {
-        if (!NeuralImeJni.isLibraryLoaded || !NeuralImeJni.nativeIsReady()) return
-        runCatching { NeuralImeJni.nativeSetIncognitoMode(enabled) }
+        learningFrozenByPrivacy = enabled
+        if (enabled) {
+            clearTapHistoryBuffer()
+        }
+        val b = backend()
+        if (!b.isAvailableAndReady()) return
+        runCatching { b.setIncognitoMode(enabled) }
     }
 
     @JvmStatic
     fun consumeLearningEvent(): String {
         if (!isReady()) return ""
-        val raw = runCatching { NeuralImeJni.nativeConsumeLearningEvent() }.getOrDefault("")
+        val raw = runCatching { backend().consumeLearningEvent() }.getOrDefault("")
         if (raw.isEmpty()) return ""
         return raw
             .replace("✦", "")
@@ -218,34 +385,86 @@ object NeuralImeBridge {
 
     @JvmStatic
     fun revertAutocorrectAndShield(origWord: String, correctedWord: String) {
-        if (!isReady() || origWord.isBlank()) return
-        lastTapCount = 0
+        clearTapHistoryBuffer()
+        if (origWord.isBlank()) return
         runCatching { TouchDatasetCollector.onRevertAutocorrect(origWord, correctedWord) }
+        if (!isReady() || learningFrozenByPrivacy) return
         runCatching {
-            NeuralImeJni.nativeRevertAutocorrectAndShield(origWord.trim(), correctedWord.trim())
+            backend().revertAutocorrectAndShield(origWord.trim(), correctedWord.trim())
         }
     }
 
     @JvmStatic
     fun addUserWord(word: String, addShield: Boolean): Boolean {
-        if (!NeuralImeJni.isLibraryLoaded || !NeuralImeJni.nativeIsReady() || word.isBlank()) return false
-        return runCatching { NeuralImeJni.nativeAddUserWord(word.trim(), addShield) }.getOrDefault(false)
+        val b = backend()
+        if (!b.isAvailableAndReady() || word.isBlank()) return false
+        return runCatching { b.addUserWord(word.trim(), addShield) }.getOrDefault(false)
     }
 
     @JvmStatic
     fun removeUserWord(word: String): Boolean {
-        if (!NeuralImeJni.isLibraryLoaded || !NeuralImeJni.nativeIsReady() || word.isBlank()) return false
-        return runCatching { NeuralImeJni.nativeRemoveUserWord(word.trim()) }.getOrDefault(false)
+        val b = backend()
+        if (!b.isAvailableAndReady() || word.isBlank()) return false
+        return runCatching { b.removeUserWord(word.trim()) }.getOrDefault(false)
     }
 
     @JvmStatic
     fun getLearnedWordsJson(maxItems: Int = 200): String {
-        if (!NeuralImeJni.isLibraryLoaded || !NeuralImeJni.nativeIsReady()) return """{"shielded":[],"learned":[]}"""
-        return runCatching { NeuralImeJni.nativeGetLearnedWordsJson(maxItems) }.getOrDefault("""{"shielded":[],"learned":[]}""")
+        val b = backend()
+        if (!b.isAvailableAndReady()) return """{"shielded":[],"learned":[]}"""
+        return runCatching { b.getLearnedWordsJson(maxItems) }.getOrDefault("""{"shielded":[],"learned":[]}""")
     }
 
     @JvmStatic
-    fun isReady(): Boolean = NeuralImeJni.isLibraryLoaded && NeuralImeJni.nativeIsReady() && neuralMasterEnabled
+    fun isValidMemoryCapsuleFilename(filename: String?, allowLegacyBin: Boolean = false): Boolean {
+        val clean = filename?.trim() ?: return false
+        if (clean.isEmpty() || clean.startsWith('.') || clean.contains("..") ||
+            clean.contains('/') || clean.contains('\\') || clean.contains('\u0000')
+        ) {
+            return false
+        }
+        val lower = clean.lowercase(Locale.ROOT)
+        if (lower.endsWith(".nup") && lower.length > 4) return true
+        if (allowLegacyBin && lower.endsWith(".bin") && lower.length > 4) return true
+        return false
+    }
+
+    @JvmStatic
+    fun readMemoryCapsuleMagic(file: File?): String? {
+        if (file == null || !file.isFile || file.length() < MIN_CAPSULE_HEADER_BYTES) return null
+        return runCatching {
+            val hdr = ByteArray(4)
+            val read = file.inputStream().use { it.read(hdr) }
+            if (read != 4) null else String(hdr, Charsets.US_ASCII)
+        }.getOrNull()
+    }
+
+    @JvmStatic
+    fun hasValidMemoryCapsuleMagic(file: File?): Boolean {
+        val magic = readMemoryCapsuleMagic(file) ?: return false
+        return magic in VALID_CAPSULE_MAGICS
+    }
+
+    @JvmStatic
+    fun exportMemoryCapsule(dstFile: File): Boolean {
+        if (!isValidMemoryCapsuleFilename(dstFile.name)) return false
+        val b = backend()
+        if (!b.isAvailableAndReady()) return false
+        val ok = runCatching { b.exportMemoryCapsule(dstFile.absolutePath) }.getOrDefault(false)
+        return ok && hasValidMemoryCapsuleMagic(dstFile)
+    }
+
+    @JvmStatic
+    fun importMemoryCapsule(srcFile: File, merge: Boolean = true): Boolean {
+        if (!isValidMemoryCapsuleFilename(srcFile.name, allowLegacyBin = false)) return false
+        if (!hasValidMemoryCapsuleMagic(srcFile)) return false
+        val b = backend()
+        if (!b.isAvailableAndReady()) return false
+        return runCatching { b.importMemoryCapsule(srcFile.absolutePath, merge) }.getOrDefault(false)
+    }
+
+    @JvmStatic
+    fun isReady(): Boolean = backend().isAvailableAndReady() && neuralMasterEnabled
 
     @JvmStatic
     fun isEnabled(context: Context?): Boolean {
@@ -262,15 +481,14 @@ object NeuralImeBridge {
     @JvmStatic
     fun onAppFocused(packageName: String?) {
         if (!isReady() || packageName.isNullOrBlank()) return
-        NeuralImeJni.nativeSetAppPackage(packageName)
+        backend().setAppPackage(packageName)
     }
 
-    private fun syncKeyboardIfNeeded(keyboard: Keyboard) {
-        val kh = System.identityHashCode(keyboard)
-        if (kh == lastSyncedKeyboardHash) return
+    @JvmStatic
+    fun packLiveLayout(keyboard: Keyboard): PackedLiveLayout? {
         val keys = keyboard.sortedKeys
         val n = keys.size
-        if (n <= 0) return
+        if (n <= 0) return null
         val codes = IntArray(n)
         val cx = FloatArray(n)
         val cy = FloatArray(n)
@@ -285,18 +503,45 @@ object NeuralImeBridge {
             ry[i] = 0.5f * k.height
         }
         val lang = keyboard.mId.locale.language.lowercase(Locale.ROOT)
-        NeuralImeJni.nativeUpdateLayout(
-            lang,
-            keyboard.mOccupiedWidth.toFloat(),
-            keyboard.mOccupiedHeight.toFloat(),
-            codes,
-            cx,
-            cy,
-            rx,
-            ry,
-            n
+        return PackedLiveLayout(
+            lang = lang,
+            kbWidth = keyboard.mOccupiedWidth.toFloat(),
+            kbHeight = keyboard.mOccupiedHeight.toFloat(),
+            codes = codes,
+            cx = cx,
+            cy = cy,
+            rx = rx,
+            ry = ry,
+            numKeys = n
         )
+    }
+
+    @JvmStatic
+    @JvmOverloads
+    fun setLiveLayout(keyboard: Keyboard, force: Boolean = false): PackedLiveLayout? {
+        val kh = System.identityHashCode(keyboard)
+        if (!force && kh == lastSyncedKeyboardHash) return null
+        val packed = packLiveLayout(keyboard) ?: return null
+        val b = backend()
+        if (b.isAvailableAndReady()) {
+            b.updateLayout(
+                packed.lang,
+                packed.kbWidth,
+                packed.kbHeight,
+                packed.codes,
+                packed.cx,
+                packed.cy,
+                packed.rx,
+                packed.ry,
+                packed.numKeys
+            )
+        }
         lastSyncedKeyboardHash = kh
+        return packed
+    }
+
+    private fun syncKeyboardIfNeeded(keyboard: Keyboard) {
+        setLiveLayout(keyboard, force = false)
     }
 
     private fun cleanContextString(ngramContext: NgramContext): String {
@@ -330,7 +575,7 @@ object NeuralImeBridge {
         if (composedData.mIsBatchMode) {
             lastTapCount = 0
             if (nPts < 2) return emptyList()
-            val words = NeuralImeJni.nativeDecodeSwipe(ip.xCoordinates, ip.yCoordinates, ip.times, nPts, ctxText)
+            val words = backend().decodeSwipe(ip.xCoordinates, ip.yCoordinates, ip.times, nPts, ctxText)
             if (inputStyle == InputStyle.TAIL_BATCH) {
                 val topDecoded = words.firstOrNull { it.isNotEmpty() } ?: ""
                 runCatching {
@@ -399,7 +644,7 @@ object NeuralImeBridge {
             lastTapCount = 0
         }
 
-        val raw = NeuralImeJni.nativeDecodeTaps(
+        val raw = backend().decodeTaps(
             if (validTapCoords) lastTapXs else null,
             if (validTapCoords) lastTapYs else null,
             if (validTapCoords) lastTapTs else null,
@@ -448,6 +693,11 @@ object NeuralImeBridge {
 
     @JvmStatic
     fun onWordCommitted(word: String, ngramContext: NgramContext) {
+        val incog = learningFrozenByPrivacy || (runCatching { Settings.getValues()?.mIncognitoModeEnabled }.getOrNull() == true)
+        if (incog) {
+            clearTapHistoryBuffer()
+            return
+        }
         if (!isReady() || word.isBlank()) return
         val cleanWord = word.trim()
         val ctxText = cleanContextString(ngramContext)
@@ -455,40 +705,44 @@ object NeuralImeBridge {
             runCatching { TouchDatasetCollector.onWordCommitted(cleanWord) }
         }
         if (cleanWord.contains(' ')) {
-            lastTapCount = 0
+            clearTapHistoryBuffer()
             val parts = cleanWord.split(Regex("\\s+")).filter { it.length >= 2 }
             if (parts.isEmpty()) return
-            CoroutineScope(Dispatchers.Default).launch {
+            val work = {
                 runCatching {
                     var runningCtx = ctxText
                     for (part in parts) {
-                        NeuralImeJni.nativeOnWordCommitted(part, runningCtx, null, null, 0)
+                        backend().onWordCommitted(part, runningCtx, null, null, 0)
                         runningCtx = if (runningCtx.isEmpty()) part else "$runningCtx $part"
                     }
                 }
             }
+            if (runCommitsInlineForTests) work() else CoroutineScope(Dispatchers.Default).launch { work() }
             return
         }
         val nTaps = lastTapCount
         val xs = if (nTaps > 0) lastTapXs else null
         val ys = if (nTaps > 0) lastTapYs else null
-        lastTapCount = 0
-        CoroutineScope(Dispatchers.Default).launch {
+        clearTapHistoryBuffer()
+        val work = {
             runCatching {
-                NeuralImeJni.nativeOnWordCommitted(cleanWord, ctxText, xs, ys, nTaps)
+                backend().onWordCommitted(cleanWord, ctxText, xs, ys, nTaps)
             }
         }
+        if (runCommitsInlineForTests) work() else CoroutineScope(Dispatchers.Default).launch { work() }
     }
 
     @JvmStatic
     fun onBackspaceUnlearn(word: String) {
-        if (!isReady()) return
-        lastTapCount = 0
+        clearTapHistoryBuffer()
         runCatching { TouchDatasetCollector.onBackspaceUnlearn(word) }
-        CoroutineScope(Dispatchers.Default).launch {
+        if (!isReady() || word.isBlank()) return
+        val clean = word.trim()
+        val work = {
             runCatching {
-                NeuralImeJni.nativeOnBackspaceUnlearn(word)
+                backend().onBackspaceUnlearn(clean)
             }
         }
+        if (runCommitsInlineForTests) work() else CoroutineScope(Dispatchers.Default).launch { work() }
     }
 }

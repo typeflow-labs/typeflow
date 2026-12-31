@@ -52,7 +52,13 @@ class SubtypeTest {
 
     @Test fun subtypeStaysEnabledOnEdits() {
         val prefs = latinIME.prefs()
-        prefs.edit().putString(Settings.PREF_ADDITIONAL_SUBTYPES, "").apply() // clear it for convenience
+        // TypeFlow seeds bilingual RU + EN out-of-the-box on first install; start from an empty enabled list here
+        // to isolate the single-subtype edit -> revert lifecycle.
+        prefs.edit()
+            .putString(Settings.PREF_ADDITIONAL_SUBTYPES, "")
+            .putString(Settings.PREF_ENABLED_SUBTYPES, "")
+            .apply()
+        SubtypeSettings.reloadEnabledSubtypes(latinIME)
 
         // edit enabled resource subtype
         val from = SubtypeSettings.getResourceSubtypesForLocale("es".constructLocale()).first()
@@ -67,5 +73,17 @@ class SubtypeTest {
         SubtypeUtilsAdditional.changeAdditionalSubtype(to, toNew, latinIME)
         assertEquals(emptyList(), SubtypeSettings.getAdditionalSubtypes().map { it.toSettingsSubtype() })
         assertEquals(from.toSettingsSubtype(), SubtypeSettings.getEnabledSubtypes(false).single().toSettingsSubtype())
+    }
+
+    @Test fun typeFlowFallbackSubtypesIncludeRussianAndEnglish() {
+        val prefs = latinIME.prefs()
+        prefs.edit()
+            .putString(Settings.PREF_ADDITIONAL_SUBTYPES, "")
+            .putString(Settings.PREF_ENABLED_SUBTYPES, "")
+            .apply()
+        SubtypeSettings.reloadEnabledSubtypes(latinIME)
+        val fallbackLangs = SubtypeSettings.getEnabledSubtypes(fallback = true).map { it.toSettingsSubtype().locale.language }.toSet()
+        assertTrue("ru" in fallbackLangs, "Expected Russian ('ru') in default fallback subtypes: $fallbackLangs")
+        assertTrue("en" in fallbackLangs, "Expected English ('en') in default fallback subtypes: $fallbackLangs")
     }
 }

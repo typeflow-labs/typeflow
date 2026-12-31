@@ -49,17 +49,19 @@ class App : Application() {
         runBlocking { jobs.joinAll() } // word should be finished before anything else is started
 
         scope.launch { // do some uncritical work in background for faster startup
-            NeuralImeBridge.initAsync(this@App)
-            SupportedEmojis.load(this@App)
-            ExpandableDictionaryUtils.initUpToDateDicts(this@App)
-            LayoutUtilsCustom.removeMissingLayouts(this@App)
-            val packageInfo = packageManager.getPackageInfo(packageName, 0)
-            @Suppress("DEPRECATION")
-            Log.i(
-                "startup", "Starting ${applicationInfo.processName} version ${packageInfo.versionName} (${
-                    packageInfo.versionCode
-                }) on Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})"
-            )
+            runCatching { NeuralImeBridge.initAsync(this@App) }
+            runCatching { SupportedEmojis.load(this@App) }
+            runCatching { ExpandableDictionaryUtils.initUpToDateDicts(this@App) }
+            runCatching { LayoutUtilsCustom.removeMissingLayouts(this@App) }
+            runCatching {
+                val packageInfo = packageManager.getPackageInfo(packageName, 0)
+                @Suppress("DEPRECATION")
+                Log.i(
+                    "startup", "Starting ${applicationInfo?.processName} version ${packageInfo?.versionName} (${
+                        packageInfo?.versionCode
+                    }) on Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})"
+                )
+            }
         }
     }
 

@@ -280,7 +280,7 @@ fun NeuralImeScreen(onClickBack: () -> Unit) {
             val ok = withContext(Dispatchers.IO) {
                 val tmp = File(ctx.cacheDir, "export_typeflow_backup.nup")
                 tmp.delete()
-                val exported = NeuralImeJni.nativeExportMemoryCapsule(tmp.absolutePath)
+                val exported = NeuralImeBridge.exportMemoryCapsule(tmp)
                 if (!exported || !tmp.isFile) return@withContext false
                 val copied = cr.openOutputStream(uri)?.use { out ->
                     tmp.inputStream().use { inp -> inp.copyTo(out) }
@@ -311,7 +311,7 @@ fun NeuralImeScreen(onClickBack: () -> Unit) {
                     true
                 } ?: false
                 if (!copied || !tmp.isFile) return@withContext false
-                val merged = NeuralImeJni.nativeImportMemoryCapsule(tmp.absolutePath, true)
+                val merged = NeuralImeBridge.importMemoryCapsule(tmp, merge = true)
                 tmp.delete()
                 merged
             }
