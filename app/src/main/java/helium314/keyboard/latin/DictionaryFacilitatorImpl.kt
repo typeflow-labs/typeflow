@@ -229,9 +229,10 @@ class DictionaryFacilitatorImpl : DictionaryFacilitator {
         mLatchForWaitingLoadingMainDictionaries = latchForWaitingLoadingMainDictionary
         scope.launch {
             try {
-                val useEmojiDict = Settings.getValues().mSuggestEmojis
+                val useEmojiDict = Settings.getValues()?.mSuggestEmojis == true
+                val groupsSnapshot = dictionaryGroups
                 val dictGroupsWithNewMainDict = locales.mapNotNull {
-                    val dictionaryGroup = findDictionaryGroupWithLocale(dictionaryGroups, it)
+                    val dictionaryGroup = findDictionaryGroupWithLocale(groupsSnapshot, it)
                     if (dictionaryGroup == null) {
                         Log.w(TAG, "Expected a dictionary group for $it but none found")
                         return@mapNotNull null // This should never happen
@@ -239,16 +240,17 @@ class DictionaryFacilitatorImpl : DictionaryFacilitator {
                     if (dictionaryGroup.getDict(Dictionary.TYPE_MAIN)?.isInitialized == true) null
                     else dictionaryGroup to DictionaryFactory.createMainDictionaryCollection(context, it, useEmojiDict)
                 }
-                synchronized(this) {
+                synchronized(this@DictionaryFacilitatorImpl) {
                     dictGroupsWithNewMainDict.forEach { (dictGroup, mainDict) ->
                         dictGroup.setMainDict(mainDict)
                     }
                 }
 
                 listener?.onUpdateMainDictionaryAvailability(hasAtLeastOneInitializedMainDictionary())
-                latchForWaitingLoadingMainDictionary.countDown()
             } catch (e: Throwable) {
                 Log.e(TAG, "could not initialize main dictionaries for $locales", e)
+            } finally {
+                latchForWaitingLoadingMainDictionary.countDown()
             }
         }
     }
@@ -529,18 +531,33 @@ class DictionaryFacilitatorImpl : DictionaryFacilitator {
         val proximityInfoHandle = keyboard.proximityInfo.nativeProximityInfo
         val weightOfLangModelVsSpatialModel = floatArrayOf(Dictionary.NOT_A_WEIGHT_OF_LANG_MODEL_VS_SPATIAL_MODEL)
 
-        val waitForOtherDicts = if (dictionaryGroups.size == 1) null else CountDownLatch(dictionaryGroups.size - 1)
-        val suggestionsArray = Array<List<SuggestedWordInfo>?>(dictionaryGroups.size) { null }
-        for (i in 1..dictionaryGroups.lastIndex) {
+        val groups = dictionaryGroups
+        if (groups.isEmpty()) {
+            return suggestionResults
+        }
+        val waitForOtherDicts = if (groups.size == 1) null else CountDownLatch(groups.size - 1)
+        val suggestionsArray = Array<List<SuggestedWordInfo>?>(groups.size) { null }
+        for (i in 1..groups.lastIndex) {
+            val group = groups[i]
             scope.launch {
-                suggestionsArray[i] = getSuggestions(composedData, ngramContext, settingsValuesForSuggestion, sessionId,
-                    proximityInfoHandle, weightOfLangModelVsSpatialModel, dictionaryGroups[i])
-                waitForOtherDicts?.countDown()
+                try {
+                    suggestionsArray[i] = getSuggestions(composedData, ngramContext, settingsValuesForSuggestion, sessionId,
+                        proximityInfoHandle, weightOfLangModelVsSpatialModel, group)
+                } catch (e: Throwable) {
+                    Log.e(TAG, "failed to get suggestions for ${group.locale}", e)
+                } finally {
+                    waitForOtherDicts?.countDown()
+                }
             }
         }
-        suggestionsArray[0] = getSuggestions(composedData, ngramContext, settingsValuesForSuggestion, sessionId,
-            proximityInfoHandle, weightOfLangModelVsSpatialModel, dictionaryGroups[0])
-        waitForOtherDicts?.await()
+        suggestionsArray[0] = try {
+            getSuggestions(composedData, ngramContext, settingsValuesForSuggestion, sessionId,
+                proximityInfoHandle, weightOfLangModelVsSpatialModel, groups[0])
+        } catch (e: Throwable) {
+            Log.e(TAG, "failed to get suggestions for primary ${groups[0].locale}", e)
+            emptyList()
+        }
+        waitForOtherDicts?.await(2, TimeUnit.SECONDS)
 
         suggestionsArray.forEach {
             if (it == null) return@forEach

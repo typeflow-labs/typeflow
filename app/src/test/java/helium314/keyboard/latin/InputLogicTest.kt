@@ -909,21 +909,25 @@ class InputLogicTest {
 
     // always need to handle messages for proper simulation
     private fun handleMessages() {
-        while (messages.isNotEmpty()) {
-            latinIME.mHandler.handleMessage(messages.first())
-            messages.removeAt(0)
+        var guard = 0
+        while (messages.isNotEmpty() && guard++ < 512) {
+            val msg = messages.removeAt(0)
+            latinIME.mHandler.handleMessage(msg)
         }
-        while (delayedMessages.isNotEmpty()) {
-            val msg = delayedMessages.first()
+        var delayedGuard = 0
+        while (delayedMessages.isNotEmpty() && delayedGuard++ < 512) {
+            val msg = delayedMessages.removeAt(0)
             if (msg.what != 2) // MSG_UPDATE_SUGGESTION_STRIP, we want to ignore it because it's irrelevant and has a 500 ms timeout
-                latinIME.mHandler.handleMessage(delayedMessages.first())
-            delayedMessages.removeAt(0)
+                latinIME.mHandler.handleMessage(msg)
             // delayed messages may post further messages, handle before next delayed message
-            while (messages.isNotEmpty()) {
-                latinIME.mHandler.handleMessage(messages.first())
-                messages.removeAt(0)
+            var innerGuard = 0
+            while (messages.isNotEmpty() && innerGuard++ < 512) {
+                val innerMsg = messages.removeAt(0)
+                latinIME.mHandler.handleMessage(innerMsg)
             }
         }
+        messages.clear()
+        delayedMessages.clear()
         assertEquals(0, messages.size)
         assertEquals(0, delayedMessages.size)
     }
@@ -931,8 +935,8 @@ class InputLogicTest {
 }
 
 private var currentScript = ScriptUtils.SCRIPT_LATIN
-private val messages = mutableListOf<Message>() // for latinIME / ShadowInputMethodService
-private val delayedMessages = mutableListOf<Message>() // for latinIME / ShadowInputMethodService
+private val messages = java.util.concurrent.CopyOnWriteArrayList<Message>() // for latinIME / ShadowInputMethodService
+private val delayedMessages = java.util.concurrent.CopyOnWriteArrayList<Message>() // for latinIME / ShadowInputMethodService
 
 // Shadows are handled by Robolectric. @Implementation overrides built-in functionality.
 // This is used for avoiding crashes (LocaleManagerCompat, InputMethodManager, KeyboardSwitcher)

@@ -114,7 +114,7 @@ class RichInputMethodManager private constructor() {
     fun onSubtypeChanged(newSubtype: InputMethodSubtype) {
         SubtypeSettings.setSelectedSubtype(context.prefs(), newSubtype)
         currentRichInputMethodSubtype = RichInputMethodSubtype.get(newSubtype)
-        scope.launch { updateShortcutIme() }
+        scope.launch { runCatching { updateShortcutIme() } }
         if (DEBUG) {
             Log.w(TAG, "onSubtypeChanged: $currentRichInputMethodSubtype")
         }
@@ -123,7 +123,7 @@ class RichInputMethodManager private constructor() {
     fun refreshSubtypeCaches() {
         inputMethodInfoCache.clear()
         currentRichInputMethodSubtype = RichInputMethodSubtype.get(SubtypeSettings.getSelectedSubtype(context.prefs()))
-        scope.launch { updateShortcutIme() }
+        scope.launch { runCatching { updateShortcutIme() } }
     }
 
     fun switchToShortcutIme(inputMethodService: InputMethodService) = scope.launch {

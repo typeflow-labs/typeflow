@@ -58,7 +58,12 @@ $stackTrace
 Last log:
 ${Log.getLog(100).joinToString("\n")}
 """)
-        defaultUncaughtExceptionHandler!!.uncaughtException(t, e)
+        val ueh = defaultUncaughtExceptionHandler
+        if (ueh != null) {
+            ueh.uncaughtException(t, e)
+        } else {
+            System.err.println("Uncaught exception in thread ${t.name}: $e")
+        }
     }
 
     private fun writeCrashReportToFile(text: String) {
